@@ -1,0 +1,559 @@
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { media } from '@kit.MediaKit';
+import { fileIo } from '@kit.CoreFileKit';
+import { image } from '@kit.ImageKit';
+import { taskpool } from '@kit.ArkTS';
+import { KeyCode } from '@kit.InputKit';
+import { decodePeaks, checkedFrame } from './DeckTasks';
+
+const waves = new taskpool.SequenceRunner();
+const MINT = '#44D5BD';
+const DIM = '#A1B2C6';
+
+function stamp(ms: number): string {
+  const mm = Math.floor(ms / 60000).toString().padStart(2, '0');
+  const ss = (Math.floor(ms / 1000) % 60).toString().padStart(2, '0');
+  return mm + ':' + ss + '.' + (Math.floor(ms / 10) % 100).toString().padStart(2, '0');
+}
+
+@Component
+export struct MediaDeck {
+  @Prop @Watch('reload') source: string = '';
+  @Prop @Watch('invalidateFrame') script: string = '';
+  @Prop @Watch('rangeChanged') startMs: number = 0;
+  @Prop @Watch('rangeChanged') endMs: number = 0;
+  @Prop @Watch('receive') command: string = '';
+  onCommit: () => void = () => {};
+  onMark: (start: number, end: number) => void = () => {};
+  onPosition: (ms: number) => void = () => {};
+  onMessage: (message: string) => void = () => {};
+
+  @State private cursorMs: number = 0;
+  @State private duration: number = 0;
+  @State private running: boolean = false;
+  @State private status: string = '';
+  @State private captionMap: image.PixelMap | null = null;
+  @State private ratio: number = 16 / 9;
+  @State private boxW: number = 0;
+  @State private boxH: number = 0;
+  private surface: XComponentController = new XComponentController();
+  private loaded: boolean = false;
+  private active: boolean = false;
+  private generation: number = 0;
+  private player: media.AVPlayer | undefined = undefined;
+  private file: fileIo.File | undefined = undefined;
+  private ready: boolean = false;
+  @State private failed: boolean = false;
+  private timer: number = -1;
+  private target: number = -1;
+  private seeking: boolean = false;
+  private pending: boolean = false;
+  private until: number = -1;
+  private revision: number = 0;
+  private failedRevision: number = -1;
+  private rendering: boolean = false;
+  private dirty: boolean = false;
+  private drawTimer: number = -1;
+  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
+  private waveW: number = 0;
+  private waveH: number = 0;
+  private peaks: Float32Array = new Float32Array(0);
+  private left: number = 0;
+  private span: number = 12000;
+
+  aboutToAppear(): void {
+    this.active = true;
+    this.reload();
+  }
+
+  aboutToDisappear(): void {
+    this.active = false;
+    this.disconnect();
+    this.invalidateFrame();
+  }
+
+  private disconnect(): void {
+    this.generation++;
+    clearInterval(this.timer);
+    this.running = false;
+    this.pending = false;
+    this.seeking = false;
+    this.ready = false;
+    this.until = -1;
+    this.target = -1;
+    this.peaks = new Float32Array(0);
+    const player = this.player;
+    const file = this.file;
+    this.player = undefined;
+    this.file = undefined;
+    this.release(player, file);
+  }
+
+  private async release(player?: media.AVPlayer, file?: fileIo.File): Promise<void> {
+    try {
+      if (player) {
+        await player.release();
+      }
+    } catch {
+      // The media service may have already invalidated this player.
+    } finally {
+      if (file) {
+        try { fileIo.closeSync(file); } catch {}
+      }
+    }
+  }
+
+  private reload(): void {
+    this.disconnect();
+    this.failed = false;
+    this.duration = 0;
+    this.ratio = 16 / 9;
+    this.status = this.source ? '加载媒体…' : '字幕预览';
+    this.left = 0;
+    this.span = 12000;
+    this.invalidateFrame();
+    if (this.active) {
+      this.locate(Math.max(0, this.startMs));
+      if (this.source && this.startMs > 0) { this.target = this.startMs; }
+      if (this.loaded && this.source) {
+        this.open(this.generation);
+      }
+    }
+  }
+
+  private fail(id: number): void {
+    if (id !== this.generation) { return; }
+    this.disconnect();
+    this.failed = true;
+    this.status = '媒体不可用';
+    this.onMessage('无法播放，请检查本地文件及视频编码');
+    this.paint();
+  }
+
+  private async open(id: number): Promise<void> {
+    try {
+      const p = await media.createAVPlayer();
+      if (id !== this.generation) {
+        await this.release(p);
+        return;
+      }
+      this.player = p;
+      const file = await fileIo.open(this.source, fileIo.OpenMode.READ_ONLY);
+      if (id !== this.generation) { fileIo.closeSync(file); return; }
+      this.file = file;
+      const size = fileIo.statSync(file.fd).size;
+      p.on('error', (error) => {
+        hilog.error(0xA361, 'Aegisub', 'player error %{public}d', error.code);
+        this.fail(id);
+      });
+      p.on('videoSizeChange', (width: number, height: number) => {
+        if (id === this.generation && width > 0 && height > 0) {
+          this.ratio = width / height;
+          this.invalidateFrame();
+        }
+      });
+      p.on('stateChange', (state: string) => {
+        if (id !== this.generation) { return; }
+        try {
+          if (state === 'initialized') {
+            p.surfaceId = this.surface.getXComponentSurfaceId();
+            p.prepare().catch(() => this.fail(id));
+          } else if (state === 'prepared') {
+            this.duration = p.duration;
+            if (this.duration <= 0) { this.fail(id); return; }
+            if (p.width > 0 && p.height > 0) { this.ratio = p.width / p.height; }
+            this.invalidateFrame();
+            this.ready = true;
+            this.span = Math.min(this.span, this.duration);
+            this.paint();
+            hilog.info(0xA361, 'Aegisub', 'player prepared %{public}dx%{public}d duration=%{public}d',
+              p.width, p.height, this.duration);
+            this.envelope(id);
+            this.pump();
+          } else if (state === 'playing') {
+            clearInterval(this.timer);
+            this.timer = setInterval(() => this.sample(p), 32);
+          } else if (state === 'paused' || state === 'completed') {
+            clearInterval(this.timer);
+            if (state === 'completed' && !this.seeking && this.target < 0) {
+              this.running = false;
+              this.until = -1;
+              this.locate(this.duration);
+            } else {
+              this.sample(p);
+            }
+          }
+        } catch { this.fail(id); }
+      });
+      p.on('seekDone', (at: number) => {
+        if (id !== this.generation) { return; }
+        this.seeking = false;
+        if (this.target < 0) {
+          const actual = p.currentTime;
+          this.locate(actual >= 0 ? actual : Math.max(0, at));
+        }
+        this.pump();
+      });
+      p.fdSrc = { fd: file.fd, offset: 0, length: size };
+    } catch { this.fail(id); }
+  }
+
+  private async envelope(id: number): Promise<void> {
+    // The worker reads only audio and retains no PCM. Bound by time, not video bitrate.
+    if (this.duration > 900000) {
+      this.status = '长片 · 仅时间轴';
+      return;
+    }
+    this.status = '生成波形…';
+    try {
+      const columns = Math.min(180000, Math.max(1000, Math.ceil(this.duration / 4)));
+      const data = await waves.execute(new taskpool.Task(decodePeaks, this.source, this.duration, columns)) as Float32Array;
+      if (id !== this.generation) { return; }
+      this.peaks = data;
+      this.status = '音频波形';
+      this.paint();
+    } catch {
+      if (id === this.generation) { this.status = '无波形 · 仅时间轴'; }
+    }
+  }
+
+  // At most one seek/play/pause in flight. Newer input replaces outstanding intent.
+  private async pump(): Promise<void> {
+    const p = this.player;
+    if (!p || !this.ready || this.pending || this.seeking) { return; }
+    const id = this.generation;
+    try {
+      if (p.state === 'playing' && (!this.running || this.target >= 0)) {
+        this.pending = true;
+        await p.pause();
+      } else if (this.target >= 0) {
+        const to = Math.min(this.duration - 1, this.target);
+        this.target = -1;
+        this.seeking = true;
+        p.seek(to, media.SeekMode.SEEK_CLOSEST);
+        return;
+      } else if (this.running && p.state !== 'playing') {
+        this.pending = true;
+        await p.play();
+      } else {
+        return;
+      }
+      if (id === this.generation) {
+        this.pending = false;
+        this.pump();
+      }
+    } catch { this.fail(id); }
+  }
+
+  // The timer is only a sampler. Never advance by adding elapsed wall time.
+  private sample(p: media.AVPlayer): void {
+    if (p !== this.player || this.seeking || this.target >= 0) { return; }
+    const at = p.currentTime;
+    if (at < 0) { return; }
+    if (this.until >= 0 && at >= this.until) {
+      this.running = false;
+      this.target = this.until;
+      this.until = -1;
+      this.pump();
+    } else if (at !== this.cursorMs) {
+      this.locate(at);
+    }
+  }
+
+  private receive(): void {
+    if (this.active) { this.control(this.command); }
+  }
+
+  private control(input: string): void {
+    const args = input.split(':');
+    if (args[0] === 'seek' || args[0] === 'stop') {
+      const ms = args[0] === 'stop' ? 0 : Math.round(Number(args[1]));
+      if (!Number.isFinite(ms)) { return; }
+      this.running = false;
+      this.until = -1;
+      this.target = Math.max(0, ms);
+      if (!this.source || this.failed) { this.locate(this.target); }
+    } else if (args[0] === 'line' || args[0] === 'play') {
+      if (!this.source || this.failed) {
+        this.locate(Math.max(0, this.startMs));
+        this.onMessage('请先载入视频');
+        return;
+      }
+      if (args[0] === 'line') {
+        if (this.endMs <= this.startMs || this.duration > 0 && this.startMs >= this.duration) {
+          this.onMessage('当前行没有可播放的区间');
+          return;
+        }
+        this.target = Math.max(0, this.startMs);
+        this.until = this.endMs;
+        this.running = true;
+      } else {
+        this.until = -1;
+        this.running = !this.running;
+        if (this.running && this.duration > 0 && this.cursorMs >= this.duration) { this.target = 0; }
+      }
+    }
+    this.pump();
+  }
+
+  private locate(ms: number): void {
+    this.cursorMs = ms;
+    if (ms < this.left || ms >= this.left + this.span) { this.center(ms); }
+    this.onPosition(ms);
+    this.paint();
+    this.scheduleFrame();
+  }
+
+  private rangeChanged(): void {
+    if (!this.active) { return; }
+    if (this.startMs < this.left || this.startMs >= this.left + this.span) { this.center(this.startMs); }
+    this.paint();
+  }
+
+  private center(ms: number): void {
+    const max = this.duration ? this.duration - this.span : ms;
+    this.left = Math.max(0, Math.min(max, ms - this.span / 3));
+  }
+
+  private zoom(factor: number): void {
+    this.span = Math.min(this.duration || 120000, Math.max(1000, this.span * factor));
+    this.center(this.cursorMs);
+    this.paint();
+  }
+
+  private pictureWidth(): number {
+    return Math.min(this.boxW, this.boxH * this.ratio);
+  }
+
+  private replace(map: image.PixelMap | null): void {
+    const previous = this.captionMap;
+    this.captionMap = map;
+    if (previous) {
+      // Let ArkUI detach the previous Image source before releasing its pixels.
+      setTimeout(() => { previous.release().catch(() => {}); }, 96);
+    }
+  }
+
+  private invalidateFrame(): void {
+    this.revision++;
+    clearTimeout(this.drawTimer);
+    this.drawTimer = -1;
+    this.dirty = false;
+    this.replace(null);
+    this.scheduleFrame();
+  }
+
+  private scheduleFrame(): void {
+    if (!this.active || !this.script || this.pictureWidth() < 2 || this.revision === this.failedRevision) { return; }
+    this.dirty = true;
+    if (!this.rendering && this.drawTimer < 0) {
+      this.drawTimer = setTimeout(() => this.drawFrame(), this.running ? 50 : 16);
+    }
+  }
+
+  private async drawFrame(): Promise<void> {
+    this.drawTimer = -1;
+    this.dirty = false;
+    this.rendering = true;
+    const version = this.revision;
+    const at = this.cursorMs;
+    try {
+      const px = this.getUIContext().vp2px(this.pictureWidth());
+      const w = Math.floor(Math.min(px, 960, 540 * this.ratio));
+      const h = Math.floor(w / this.ratio);
+      if (w < 2 || h < 2) { return; }
+      const rgba = await checkedFrame(this.script, at, w, h);
+      if (version !== this.revision || !this.running && this.cursorMs !== at) { return; }
+      if (!rgba.length) {
+        this.replace(null);
+        return;
+      }
+      const buffer = rgba.byteOffset === 0 && rgba.byteLength === rgba.buffer.byteLength ? rgba.buffer : rgba.slice().buffer;
+      this.replace(image.createPixelMapSync(buffer, {
+        size: { width: w, height: h },
+        srcPixelFormat: image.PixelMapFormat.RGBA_8888,
+        alphaType: image.AlphaType.PREMUL
+      }));
+    } catch {
+      if (version === this.revision) {
+        this.failedRevision = version;
+        this.replace(null);
+        this.onMessage('字幕预览失败，请检查 ASS 格式与字体');
+      }
+    } finally {
+      this.rendering = false;
+      if (this.dirty) { this.scheduleFrame(); }
+    }
+  }
+
+  private paint(): void {
+    const c = this.ctx;
+    const w = this.waveW;
+    const h = this.waveH;
+    if (!this.active || w < 2 || h < 24) { return; }
+    const scale = w / this.span;
+    const a = (this.startMs - this.left) * scale;
+    const b = (this.endMs - this.left) * scale;
+    const mid = (h + 20) / 2;
+    c.fillStyle = '#0A101A';
+    c.fillRect(0, 0, w, h);
+    c.fillStyle = '#18313A';
+    c.fillRect(Math.max(0, a), 20, Math.max(0, Math.min(b, w) - Math.max(0, a)), h - 20);
+    c.fillStyle = '#1A2636';
+    c.fillRect(0, 0, w, 20);
+    c.font = '11vp sans-serif';
+    let step = 100;
+    while (step * scale < 76) { step *= 2; }
+    for (let t = Math.ceil(this.left / step) * step; t < this.left + this.span; t += step) {
+      const x = (t - this.left) * scale;
+      c.fillStyle = DIM;
+      c.fillText(stamp(t), x + 4, 14);
+      c.fillStyle = '#2B394A';
+      c.fillRect(x, 16, 1, h - 16);
+    }
+    c.fillStyle = '#435568';
+    c.fillRect(0, mid, w, 1);
+    const n = this.peaks.length / 2;
+    if (n && this.duration > 0) {
+      const count = Math.min(Math.ceil(w), 1600);
+      const stepX = w / count;
+      const bins = n * this.span / this.duration / count;
+      const base = n * this.left / this.duration;
+      for (let i = 0; i < count; i++) {
+        let low = 0;
+        let high = 0;
+        const last = Math.min(n, Math.ceil(base + (i + 1) * bins));
+        for (let j = Math.floor(base + i * bins); j < last; j++) {
+          low = Math.min(low, this.peaks[2 * j]);
+          high = Math.max(high, this.peaks[2 * j + 1]);
+        }
+        const x = i * stepX;
+        c.fillStyle = x >= a && x <= b ? MINT : '#699ABE';
+        const amplitude = (h - 24) * 0.48;
+        c.fillRect(x, mid - high * amplitude, stepX, Math.max(1, (high - low) * amplitude));
+      }
+    }
+    c.fillStyle = MINT;
+    c.fillRect(a, 20, 2, h - 20);
+    c.fillRect(a, 20, 7, 6);
+    c.fillStyle = '#FFA77C';
+    c.fillRect(b - 2, 20, 2, h - 20);
+    c.fillRect(b - 7, 20, 7, 6);
+    c.fillStyle = '#FFFFFF';
+    c.fillRect((this.cursorMs - this.left) * scale, 0, 1.5, h);
+  }
+
+  private mark(ms: number, start: boolean): void {
+    const at = Math.max(0, Math.round(ms / 10) * 10);
+    if (start) {
+      this.onMark(at, Math.max(this.endMs, at + 10));
+    } else {
+      this.onMark(Math.max(0, Math.min(this.startMs, at - 10)), Math.max(10, at));
+    }
+    this.control('seek:' + at);
+  }
+
+  private keyboard(e: KeyEvent): boolean {
+    if (e.type !== KeyType.Down) { return false; }
+    if (e.getModifierKeyState && e.getModifierKeyState(['Ctrl'])) { return false; }
+    switch (e.keyCode) {
+      case KeyCode.KEYCODE_R:
+      case KeyCode.KEYCODE_S:
+      case KeyCode.KEYCODE_SPACE: this.control('line'); break;
+      case KeyCode.KEYCODE_G:
+      case KeyCode.KEYCODE_ENTER: this.onCommit(); break;
+      case KeyCode.KEYCODE_DPAD_LEFT: this.control('seek:' + (this.cursorMs - 40)); break;
+      case KeyCode.KEYCODE_DPAD_RIGHT: this.control('seek:' + (this.cursorMs + 40)); break;
+      case KeyCode.KEYCODE_I: this.mark(this.cursorMs, true); break;
+      case KeyCode.KEYCODE_O: this.mark(this.cursorMs, false); break;
+      default: return false;
+    }
+    return true;
+  }
+
+  @Builder
+  private deckButton(label: string, action: () => void, accent: boolean = false) {
+    Button(label === '播放' && this.running ? '暂停' : label, { type: ButtonType.Normal })
+      .fontSize(12).fontColor(accent ? Color.Black : Color.White)
+      .backgroundColor(accent ? MINT : '#253344').borderRadius(5)
+      .height(28).padding({ left: 9, right: 9 }).onClick(action)
+  }
+
+  build() {
+    Row() {
+      Stack() {
+        XComponent({ type: XComponentType.SURFACE, controller: this.surface })
+          .width(this.pictureWidth() > 0 ? this.pictureWidth() : '100%')
+          .height(this.pictureWidth() > 0 ? this.pictureWidth() / this.ratio : '100%')
+          .onLoad(() => {
+            this.loaded = true;
+            if (this.active && this.source) { this.open(this.generation); }
+          })
+          .onDestroy(() => {
+            this.loaded = false;
+            this.disconnect();
+          })
+        if (!this.source || this.failed) {
+          Rect().width('100%').height('100%').fill('#060A11')
+        }
+        if (this.captionMap !== null) {
+          Image(this.captionMap).width(this.pictureWidth()).height(this.pictureWidth() / this.ratio)
+            .objectFit(ImageFit.Fill).hitTestBehavior(HitTestMode.None)
+        }
+      }
+      .width('38%').height('100%').backgroundColor(Color.Black).clip(true)
+      .onAreaChange((_, area) => {
+        this.boxW = Number(area.width);
+        this.boxH = Number(area.height);
+        this.invalidateFrame();
+      })
+
+      Column({ space: 7 }) {
+        Row({ space: 10 }) {
+          Text(this.status).fontSize(12).fontColor(MINT).maxLines(1)
+          Blank()
+          Text(stamp(this.cursorMs)).fontSize(15).fontColor(Color.White).fontWeight(FontWeight.Medium)
+          Text('/  ' + stamp(this.duration)).fontSize(12).fontColor(DIM)
+        }
+        .width('100%').height(20)
+
+        Canvas(this.ctx)
+          .width('100%').layoutWeight(1).focusable(true).focusOnTouch(true)
+          .onReady(() => {
+            this.waveW = this.ctx.width;
+            this.waveH = this.ctx.height;
+            this.paint();
+          })
+          .onMouse((e: MouseEvent) => {
+            if (e.action !== MouseAction.Press || !this.waveW) { return; }
+            const ms = this.left + this.span * e.x / this.waveW;
+            if (e.y <= 20 || e.button === MouseButton.Middle) {
+              this.control('seek:' + ms);
+            } else if (e.button === MouseButton.Left || e.button === MouseButton.Right) {
+              this.mark(ms, e.button === MouseButton.Left);
+            }
+          })
+          .onKeyEvent((e: KeyEvent) => this.keyboard(e))
+
+        Row({ space: 6 }) {
+          this.deckButton('播放', () => this.control('play'), true)
+          this.deckButton('试听本行', () => this.control('line'))
+          this.deckButton('停止', () => this.control('stop'))
+          Blank()
+          this.deckButton('−', () => this.zoom(2))
+          this.deckButton('+', () => this.zoom(0.5))
+        }
+        .width('100%')
+        Row({ space: 8 }) {
+          Text('左键 / I  起点  ' + stamp(this.startMs)).fontSize(11).fontColor(MINT)
+          Text('右键 / O  终点  ' + stamp(this.endMs)).fontSize(11).fontColor('#FFA77C')
+          Blank()
+          Text('点刻度定位').fontSize(11).fontColor(DIM).maxLines(1)
+        }
+        .width('100%')
+      }
+      .layoutWeight(1).height('100%').padding(10)
+    }
+    .width('100%').height('100%').backgroundColor('#101722')
+  }
+}

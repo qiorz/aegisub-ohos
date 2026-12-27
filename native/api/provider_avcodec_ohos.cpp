@@ -1,0 +1,956 @@
+// Aegisub on OHOS -- the platform decoder for audio that Aegisub's own RIFF
+// reader cannot handle (MP3, AAC, FLAC, Vorbis, Opus, ...).
+//
+// Why the platform decoder and not a vendored one
+// ----------------------------------------------
+// OHOS exposes a complete demux + decode pipeline in the NDK, so nothing is
+// vendored: OH_AVSource opens the container, OH_AVDemuxer pulls the audio track's
+// samples, and OH_AudioCodec turns them into PCM.  This keeps the port from
+// carrying a second copy of every codec the desktop version delegates to FFmpeg.
+//
+// Why the mode and the call ordering are probed rather than assumed
+// ----------------------------------------------------------------
+// OH_AudioCodec is normally asynchronous (callbacks) with an opt-in synchronous mode
+// (API 20+) that would be much simpler for a one-shot whole-file decode.  Three
+// assumptions about this device turned out to be wrong:
+//
+//   * that the decoder accepts OH_MD_KEY_ENABLE_SYNC_MODE, because the encoder does
+//     -- it does not;
+//   * that a Configure failure could be retried after a Reset -- the handle is left
+//     unusable, so the next call reports AV_ERR_INVALID_VAL and looks like its own,
+//     unrelated failure;
+//   * that RegisterCallback only has to precede Prepare -- on this device it fails
+//     with AV_ERR_INVALID_VAL on a Configured codec as well.
+//
+// So probe_configuration() enumerates the combinations on freshly created codecs and
+// reports which one the device accepts.  Enumerating costs one extra round trip and
+// removes the guesswork entirely, which is the better trade for an API whose error
+// codes do not distinguish "wrong order" from "invalid argument".
+//
+// The decode is eager: agi::AudioProvider is a synchronous random-access interface,
+// so the whole file is materialised up front and served from memory.
+//
+// Compiled only where the media stack is linkable; see provider_avcodec.h.
+
+#include "provider_avcodec.h"
+
+#ifndef AGI_HAVE_MEDIA_STACK
+
+// Without the media stack, WAV still works through Aegisub's own reader.  This
+// reports honestly that nothing else is available rather than pretending a
+// compressed file was empty.
+#include <libaegisub/audio/provider.h>
+#include <libaegisub/fs.h>
+
+#include <memory>
+
+std::unique_ptr<agi::AudioProvider> CreateAVCodecAudioProvider(agi::fs::path const &path,
+                                                              int64_t *out_tracks) {
+	(void)path;
+	if (out_tracks)
+		*out_tracks = 0;
+	return nullptr;
+}
+
+bool DecodeAVCodecPeaks(int, int, int, float *) { return false; }
+
+#else // AGI_HAVE_MEDIA_STACK
+
+#include <libaegisub/audio/provider.h>
+#include <libaegisub/exception.h>
+#include <libaegisub/fs.h>
+
+#include <multimedia/player_framework/native_avbuffer.h>
+#include <multimedia/player_framework/native_avcodec_audiocodec.h>
+#include <multimedia/player_framework/native_avcodec_base.h>
+#include <multimedia/player_framework/native_avdemuxer.h>
+#include <multimedia/player_framework/native_averrors.h>
+#include <multimedia/player_framework/native_avformat.h>
+#include <multimedia/player_framework/native_avsource.h>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace {
+
+/// Destroys a codec handle; used as the deleter for every owning pointer below.
+void destroy_codec(OH_AVCodec *c) {
+	if (c)
+		OH_AudioCodec_Destroy(c);
+}
+
+using CodecPtr = std::unique_ptr<OH_AVCodec, void (*)(OH_AVCodec *)>;
+
+struct SourceGuard {
+	OH_AVSource *p = nullptr;
+	~SourceGuard() { if (p) OH_AVSource_Destroy(p); }
+};
+
+struct DemuxerGuard {
+	OH_AVDemuxer *p = nullptr;
+	~DemuxerGuard() { if (p) OH_AVDemuxer_Destroy(p); }
+};
+
+struct FormatGuard {
+	OH_AVFormat *p = nullptr;
+	~FormatGuard() { if (p) OH_AVFormat_Destroy(p); }
+};
+
+struct FdGuard {
+	int fd = -1;
+	~FdGuard() { if (fd >= 0) close(fd); }
+};
+
+/// PCM produced by the decoder, in whatever layout the codec reported.
+struct DecodedAudio {
+	std::vector<uint8_t> bytes;
+	int channels = 0;
+	int sample_rate = 0;
+	/// Bytes per sample *per channel*, matching AudioProvider::bytes_per_sample.
+	int bytes_per_sample = 0;
+	bool is_float = false;
+};
+
+/// Map a sample-format enum onto the provider's vocabulary.
+///
+/// Planar layouts (the *P members) are refused rather than handled: the provider
+/// interface is interleaved, and treating a planar buffer as interleaved produces
+/// noise with no hint about why, whereas refusing names the format.
+bool describe_sample_format(int32_t format, int *bytes_per_sample, bool *is_float,
+                            const char **name) {
+	switch (format) {
+		case SAMPLE_U8:    *bytes_per_sample = 1; *is_float = false; *name = "U8";    return true;
+		case SAMPLE_S16LE: *bytes_per_sample = 2; *is_float = false; *name = "S16LE"; return true;
+		case SAMPLE_S24LE: *bytes_per_sample = 3; *is_float = false; *name = "S24LE"; return true;
+		case SAMPLE_S32LE: *bytes_per_sample = 4; *is_float = false; *name = "S32LE"; return true;
+		case SAMPLE_F32LE: *bytes_per_sample = 4; *is_float = true;  *name = "F32LE"; return true;
+		case SAMPLE_U8P:   *name = "U8P (planar)";  return false;
+		case SAMPLE_S16P:  *name = "S16P (planar)"; return false;
+		case SAMPLE_S24P:  *name = "S24P (planar)"; return false;
+		case SAMPLE_S32P:  *name = "S32P (planar)"; return false;
+		case SAMPLE_F32P:  *name = "F32P (planar)"; return false;
+		default:           *name = "unknown";       return false;
+	}
+}
+
+/// Serve an in-memory PCM buffer through the agi::AudioProvider interface.
+///
+/// Deliberately separate from libaegisub/audio/provider_ram.cpp: that one fills
+/// itself from a background thread and returns zeroes for anything the thread has not
+/// reached yet, relying on a waiting layer above it to hide that.  Here the decode is
+/// already finished, so the whole buffer is available immediately.
+class DecodedPCMProvider final : public agi::AudioProvider {
+	std::shared_ptr<DecodedAudio const> audio;
+
+public:
+	explicit DecodedPCMProvider(std::shared_ptr<DecodedAudio const> decoded)
+	: audio(std::move(decoded)) {
+		channels = audio->channels;
+		sample_rate = audio->sample_rate;
+		bytes_per_sample = audio->bytes_per_sample;
+		float_samples = audio->is_float;
+
+		const int frame_bytes = channels * bytes_per_sample;
+		num_samples = frame_bytes > 0
+			? static_cast<int64_t>(audio->bytes.size()) / frame_bytes
+			: 0;
+		decoded_samples = num_samples;
+	}
+
+protected:
+	void FillBuffer(void *buf, int64_t start, int64_t count) const override {
+		const int frame_bytes = channels * bytes_per_sample;
+		const int64_t offset = start * frame_bytes;
+		const int64_t wanted = count * frame_bytes;
+
+		if (frame_bytes <= 0 || offset < 0 || wanted <= 0) {
+			ZeroFill(buf, count);
+			return;
+		}
+
+		const int64_t available = static_cast<int64_t>(audio->bytes.size());
+		if (offset >= available) {
+			ZeroFill(buf, count);
+			return;
+		}
+
+		const int64_t readable = (offset + wanted <= available) ? wanted : available - offset;
+		std::memcpy(buf, audio->bytes.data() + offset, static_cast<size_t>(readable));
+		if (readable < wanted) {
+			// ZeroFill takes a sample count, so the remainder is expressed in whole
+			// frames rather than bytes.
+			ZeroFill(static_cast<uint8_t *>(buf) + readable, (wanted - readable) / frame_bytes);
+		}
+	}
+};
+
+/// Find the first audio track, returning its index and format.
+///
+/// OH_MD_KEY_TRACK_TYPE is an int32 (OH_MediaType), NOT a string, while the codec is
+/// named by OH_MD_KEY_CODEC_MIME (char*).  Getting that pair backwards is the most
+/// common mistake with this API, and it fails by finding no track at all.
+bool find_audio_track(OH_AVSource *source, uint32_t *out_index, std::string *out_mime,
+                      int32_t *out_rate, int32_t *out_channels) {
+	FormatGuard source_format;
+	source_format.p = OH_AVSource_GetSourceFormat(source);
+	if (!source_format.p)
+		return false;
+
+	int32_t track_count = 0;
+	if (!OH_AVFormat_GetIntValue(source_format.p, OH_MD_KEY_TRACK_COUNT, &track_count))
+		return false;
+
+	for (int32_t i = 0; i < track_count; ++i) {
+		FormatGuard track_format;
+		track_format.p = OH_AVSource_GetTrackFormat(source, static_cast<uint32_t>(i));
+		if (!track_format.p)
+			continue;
+
+		int32_t type = -1;
+		if (!OH_AVFormat_GetIntValue(track_format.p, OH_MD_KEY_TRACK_TYPE, &type))
+			continue;
+		if (type != MEDIA_TYPE_AUD)
+			continue;
+
+		const char *mime = nullptr;
+		if (!OH_AVFormat_GetStringValue(track_format.p, OH_MD_KEY_CODEC_MIME, &mime) || !mime)
+			continue;
+
+		int32_t rate = 0;
+		int32_t channels = 0;
+		OH_AVFormat_GetIntValue(track_format.p, OH_MD_KEY_AUD_SAMPLE_RATE, &rate);
+		OH_AVFormat_GetIntValue(track_format.p, OH_MD_KEY_AUD_CHANNEL_COUNT, &channels);
+
+		*out_index = static_cast<uint32_t>(i);
+		*out_mime = mime;
+		*out_rate = rate;
+		*out_channels = channels;
+		return true;
+	}
+
+	return false;
+}
+
+/// Upper bound on decoded output.
+///
+/// A codec that never signals EOS would otherwise grow the buffer until the process
+/// died, taking the whole application with it and leaving no diagnostic.
+///
+/// **Lowered from 1 GiB to 256 MiB to test a hypothesis, and kept because it is the better bound anyway.**
+/// Both files on the test device hit the old cap exactly -- 29 075 456 samples at 44.1 kHz is about 1 GiB
+/// decoded -- so the cap, not the file, decided how much memory the audio path asked for.  The crash that
+/// follows a close resisted six rounds of investigation: every step of `closeVideoSample` and `closeAudio`
+/// ran to completion, the descriptor close succeeded, and the probe function returned normally -- and then
+/// the process died about twenty seconds later.  Meanwhile `--ps norelease`, which only skips the free,
+/// survived.  A large free followed by a late fault is the shape of something still reading the buffer.
+///
+/// 256 MiB is 24 minutes of 44.1 kHz float stereo, which is longer than any subtitle source needs, so this
+/// is not purely a diagnostic: it is a bound that does not let one audio track take a quarter of the
+/// device's memory.
+constexpr size_t kMaxDecodedBytes = 256u << 20;
+
+
+/// State shared with the decode callbacks.
+///
+/// The callbacks may not block or call back into the codec, so they only touch this
+/// under its mutex and signal the waiting thread.  The caller blocks until the output
+/// EOS arrives, an error is reported, or a deadline passes; the deadline matters
+/// because a callback that never fires would otherwise hang the caller.
+struct AsyncDecode {
+	std::mutex mutex;
+	std::condition_variable cv;
+
+	OH_AVDemuxer *demuxer = nullptr;
+	uint32_t track = 0;
+
+	std::vector<uint8_t> bytes;
+	bool output_done = false;
+	bool failed = false;
+	std::string error;
+};
+
+void async_on_error(OH_AVCodec *, int32_t error_code, void *user) {
+	auto *state = static_cast<AsyncDecode *>(user);
+	std::lock_guard<std::mutex> lock(state->mutex);
+	state->failed = true;
+	state->error = "the decoder reported error " + std::to_string(error_code);
+	state->cv.notify_all();
+}
+
+/// Present only because RegisterCallback requires a non-null pointer for every member.
+///
+/// It fires when the rate, channel count or sample format changes mid-stream.  The
+/// samples already collected keep their original framing and there is no way to
+/// reframe them without re-decoding, so the only useful action is to read the new
+/// description for the record; the alternative -- refusing every file that changes
+/// layout mid-stream -- would reject working audio for no benefit.
+void async_on_stream_changed(OH_AVCodec *, OH_AVFormat *, void *) { }
+
+void async_on_new_output(OH_AVCodec *codec, uint32_t index, OH_AVBuffer *buffer, void *user) {
+	auto *state = static_cast<AsyncDecode *>(user);
+
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+
+		if (buffer && state->bytes.size() < kMaxDecodedBytes) {
+			OH_AVCodecBufferAttr attr = {};
+			if (OH_AVBuffer_GetBufferAttr(buffer, &attr) == AV_ERR_OK) {
+				const uint8_t *addr = OH_AVBuffer_GetAddr(buffer);
+				if (addr && attr.size > 0) {
+					const size_t at = state->bytes.size();
+					state->bytes.resize(at + static_cast<size_t>(attr.size));
+					std::memcpy(state->bytes.data() + at, addr + attr.offset,
+					            static_cast<size_t>(attr.size));
+				}
+				// EOS is a buffer flag, not an error code, and it is tested as a bit
+				// because other flags may be OR-ed in.
+				if (attr.flags & AVCODEC_BUFFER_FLAGS_EOS)
+					state->output_done = true;
+			}
+		}
+
+		if (state->bytes.size() >= kMaxDecodedBytes && !state->output_done) {
+			state->failed = true;
+			state->error = "the decoder produced over 1 GiB of PCM without signalling EOS";
+		}
+	}
+
+	// Release outside the lock: the codec may deliver the next buffer on another
+	// thread while this call runs, and holding the mutex across it would serialise the
+	// decode against itself.
+	OH_AudioCodec_FreeOutputBuffer(codec, index);
+
+	std::lock_guard<std::mutex> lock(state->mutex);
+	state->cv.notify_all();
+}
+
+void async_on_need_input(OH_AVCodec *codec, uint32_t index, OH_AVBuffer *buffer, void *user) {
+	auto *state = static_cast<AsyncDecode *>(user);
+
+	// The demuxer writes straight into the codec's own buffer.  At end of file it
+	// reports AV_ERR_UNKNOWN -- there is no EOS error code -- and that is the signal to
+	// push an empty buffer flagged as EOS.  Without that push the decoder waits
+	// forever, which is the failure this handshake exists to avoid.
+	//
+	// The demuxer call stays outside the lock because it can block on file I/O, and the
+	// error callback must remain free to report a failure meanwhile.
+	const OH_AVErrCode read = OH_AVDemuxer_ReadSampleBuffer(state->demuxer, state->track, buffer);
+
+	std::lock_guard<std::mutex> lock(state->mutex);
+	if (state->failed)
+		return;
+
+	if (read != AV_ERR_OK) {
+		OH_AVCodecBufferAttr attr = {};
+		attr.size = 0;
+		attr.flags = AVCODEC_BUFFER_FLAGS_EOS;
+		OH_AVBuffer_SetBufferAttr(buffer, &attr);
+	}
+
+	if (OH_AudioCodec_PushInputBuffer(codec, index) != AV_ERR_OK) {
+		state->failed = true;
+		state->error = "PushInputBuffer failed";
+		state->cv.notify_all();
+	}
+}
+
+/// Install the decode callbacks.
+///
+/// EVERY function pointer must be non-null.  That is the whole reason this file went
+/// through four rounds of on-device probing: RegisterCallback rejects a struct with a
+/// null member with AV_ERR_INVALID_VAL (3), which is indistinguishable from a bad
+/// argument or a wrong call order, and the documentation says nothing about it.  A
+/// measured comparison settled it:
+///
+///     decoder, all-null callbacks                     -> 3
+///     decoder, onError + onStreamChanged + io + out   -> 0
+///
+/// onStreamChanged therefore cannot simply be left null to mean "not interested"; it
+/// needs a body that does nothing.
+bool install_callbacks(OH_AVCodec *codec, AsyncDecode *state, std::string *error) {
+	OH_AVCodecCallback callbacks = {};
+	callbacks.onError = async_on_error;
+	callbacks.onStreamChanged = async_on_stream_changed;
+	callbacks.onNeedInputBuffer = async_on_need_input;
+	callbacks.onNewOutputBuffer = async_on_new_output;
+
+	const OH_AVErrCode rc = OH_AudioCodec_RegisterCallback(codec, callbacks, state);
+	if (rc != AV_ERR_OK) {
+		*error = "OH_AudioCodec_RegisterCallback failed with "
+		       + std::to_string(static_cast<int>(rc));
+		return false;
+	}
+	return true;
+}
+
+/// A TaskPool request owns only the envelope. Each codec buffer is consumed
+/// before its index is returned. Column windows match agi_audio_waveform:
+/// floor(x * stride) through floor(x * stride) + floor(stride), inclusive.
+struct StreamingPeaks {
+	int duration_ms;
+	int columns;
+	float *values;
+	int column = 0;
+	int64_t frames = 0;
+
+	// Request S16LE, but honor other interleaved formats a codec reports.
+	static int sample16(DecodedAudio const &pcm, const uint8_t *p) {
+		if (pcm.is_float) {
+			float value;
+			std::memcpy(&value, p, sizeof(value));
+			if (value != value) return 0;
+			return static_cast<int>(std::clamp(value * 32768.0f, -32768.0f, 32767.0f));
+		}
+		if (pcm.bytes_per_sample == 1) return (int(*p) - 128) * 256;
+		// Keep the high two bytes of signed 16/24/32-bit little-endian PCM.
+		p += pcm.bytes_per_sample - 2;
+		return static_cast<int16_t>(p[0] | (int(p[1]) << 8));
+	}
+
+	bool append(DecodedAudio const &pcm, const uint8_t *data, int32_t size) {
+		if (pcm.channels < 1 || pcm.channels > 32 || pcm.sample_rate < 1 || pcm.sample_rate > 768000 ||
+		    pcm.bytes_per_sample < 1 || pcm.bytes_per_sample > 4) return false;
+		const int frame_bytes = pcm.bytes_per_sample * pcm.channels;
+		if (size % frame_bytes) return false;
+		const int64_t end = frames + size / frame_bytes;
+		const int64_t numerator = int64_t(duration_ms) * pcm.sample_rate;
+		const int64_t denominator = int64_t(columns) * 1000;
+		const int64_t width = numerator / denominator + 1;
+		while (column < columns) {
+			const int64_t first = column * numerator / denominator;
+			if (first >= end) break;
+			const int64_t last = first + width;
+			float &low = values[column * 2];
+			float &high = values[column * 2 + 1];
+			for (int64_t i = std::max(first, frames); i < std::min(last, end); ++i) {
+				const uint8_t *frame = data + (i - frames) * frame_bytes;
+				int sum = 0;
+				for (int c = 0; c < pcm.channels; ++c)
+					sum += sample16(pcm, frame + pcm.bytes_per_sample * c);
+				const float mono = (sum / pcm.channels) / 32768.0f;
+				low = std::min(low, mono);
+				high = std::max(high, mono);
+			}
+			if (last > end) break;
+			++column;
+		}
+		frames = end;
+		return true;
+	}
+};
+
+/// Decode the whole track through the synchronous interface.
+///
+/// Straight-line and therefore much easier to reason about than the callback path: no
+/// second thread, no handshake, and no way to deadlock.  It needs
+/// OH_MD_KEY_ENABLE_SYNC_MODE to have been accepted, which probe_configuration reports.
+bool decode_sync(OH_AVCodec *codec, OH_AVDemuxer *demuxer, uint32_t track, DecodedAudio *out,
+                 std::string *error, StreamingPeaks *peaks = nullptr) {
+	// ---------------------------------------------------------------------
+	// Every way out of this function stops the codec, including the failures.
+	// ---------------------------------------------------------------------
+	// The early returns below used to leave a **started** codec behind, and the caller destroys it after
+	// the return.  `OH_AudioCodec_Destroy` on a running codec is not defined to work -- the comment at the
+	// normal exit says exactly that, and it was applied only to the normal exit.  The symptom fits: the
+	// load reports success, and the process dies of a SIGSEGV about twenty seconds later, which is the kind
+	// of delay a codec's own worker thread produces when it is torn down underneath it.
+	//
+	// A scope guard rather than a `Stop` before each return: the returns are five and will become six, and
+	// the rule "stop before destroying" is one this function cannot be trusted to remember.
+	struct StopOnExit {
+		OH_AVCodec *codec = nullptr;
+		bool started = false;
+		~StopOnExit() {
+			if (started && codec)
+				OH_AudioCodec_Stop(codec);
+		}
+	} stopped;
+	stopped.codec = codec;
+
+	if (OH_AudioCodec_Prepare(codec) != AV_ERR_OK) {
+		*error = "OH_AudioCodec_Prepare failed";
+		return false;
+	}
+	if (OH_AudioCodec_Start(codec) != AV_ERR_OK) {
+		*error = "OH_AudioCodec_Start failed";
+		return false;
+	}
+	stopped.started = true;
+
+	// A stream change may supply the actual sample rate after the first push.
+	auto read_layout = [&]() -> bool {
+		FormatGuard description;
+		description.p = OH_AudioCodec_GetOutputDescription(codec);
+		if (description.p) {
+			int32_t rate = 0, channels = 0, sample_format = SAMPLE_S16LE;
+			OH_AVFormat_GetIntValue(description.p, OH_MD_KEY_AUD_SAMPLE_RATE, &rate);
+			OH_AVFormat_GetIntValue(description.p, OH_MD_KEY_AUD_CHANNEL_COUNT, &channels);
+			OH_AVFormat_GetIntValue(description.p, OH_MD_KEY_AUDIO_SAMPLE_FORMAT, &sample_format);
+
+			if (rate > 0) out->sample_rate = rate;
+			if (channels > 0) out->channels = channels;
+
+			const char *name = "unknown";
+			if (!describe_sample_format(sample_format, &out->bytes_per_sample, &out->is_float,
+			                            &name)) {
+				*error = std::string("unsupported decoder output format: ") + name;
+				return false;
+			}
+		}
+		if (out->channels <= 0 || out->sample_rate <= 0) {
+			*error = "the decoder did not report a usable PCM layout";
+			return false;
+		}
+		return true;
+	};
+	if (!read_layout()) return false;
+
+	const int64_t timeout_us = 2000;   // 2 ms per poll; the loop is bounded by the file
+	bool input_done = false;
+	bool output_done = false;
+	int stalled_polls = 0;
+	using Clock = std::chrono::steady_clock;
+	const auto deadline = Clock::now() + std::chrono::seconds(120);
+	auto progress = Clock::now();
+
+	while (!output_done) {
+		if (peaks) {
+			const auto now = Clock::now();
+			if (now >= deadline || now - progress >= std::chrono::seconds(10)) {
+				*error = "waveform decoder timed out";
+				return false;
+			}
+		}
+		// --- input ----------------------------------------------------------
+		if (!input_done) {
+			uint32_t index = 0;
+			const OH_AVErrCode rc = OH_AudioCodec_QueryInputBuffer(codec, &index, timeout_us);
+
+			if (rc == AV_ERR_TRY_AGAIN_LATER || rc == AV_ERR_STREAM_CHANGED) {
+				// Nothing to do this instant; the output half below still progresses.
+			}
+			else if (rc == AV_ERR_OK) {
+				OH_AVBuffer *buffer = OH_AudioCodec_GetInputBuffer(codec, index);
+				if (!buffer) {
+					*error = "GetInputBuffer returned null for index " + std::to_string(index);
+					return false;
+				}
+
+				// The demuxer writes straight into the codec's own buffer.  At end of
+				// file it reports AV_ERR_UNKNOWN -- there is no EOS error code -- and
+				// that is the signal to push an empty buffer flagged as EOS.  Without
+				// that push the decoder waits forever.
+				const OH_AVErrCode read = OH_AVDemuxer_ReadSampleBuffer(demuxer, track, buffer);
+				OH_AVCodecBufferAttr attr = {};
+				if (read != AV_ERR_OK) {
+					if (peaks && read != AV_ERR_UNKNOWN) return false;
+					attr.flags = AVCODEC_BUFFER_FLAGS_EOS;
+					if (OH_AVBuffer_SetBufferAttr(buffer, &attr) != AV_ERR_OK) {
+						*error = "could not mark end of stream";
+						return false;
+					}
+				} else if (peaks && OH_AVBuffer_GetBufferAttr(buffer, &attr) != AV_ERR_OK) {
+					*error = "could not read input buffer flags";
+					return false;
+				}
+				input_done = (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) != 0;
+
+				if (OH_AudioCodec_PushInputBuffer(codec, index) != AV_ERR_OK) {
+					*error = "PushInputBuffer failed";
+					return false;
+				}
+			}
+			else {
+				*error = "QueryInputBuffer failed with " + std::to_string(static_cast<int>(rc));
+				return false;
+			}
+		}
+
+		// --- output ---------------------------------------------------------
+		uint32_t index = 0;
+		const OH_AVErrCode rc = OH_AudioCodec_QueryOutputBuffer(codec, &index, timeout_us);
+
+		if (rc == AV_ERR_TRY_AGAIN_LATER) {
+			// Bounded: a codec that stops producing must not spin forever, because that
+			// hangs the caller instead of reporting a failure.
+			if (++stalled_polls > 20000) {
+				*error = "the decoder stopped producing output";
+				return false;
+			}
+			continue;
+		}
+		if (rc == AV_ERR_STREAM_CHANGED) {
+			if (peaks) {
+				const int rate = out->sample_rate;
+				if (!read_layout() || (peaks->frames && out->sample_rate != rate)) return false;
+			}
+			continue;
+		}
+		if (rc != AV_ERR_OK) {
+			*error = "QueryOutputBuffer failed with " + std::to_string(static_cast<int>(rc));
+			return false;
+		}
+
+		stalled_polls = 0;
+		OH_AVBuffer *buffer = OH_AudioCodec_GetOutputBuffer(codec, index);
+		if (peaks) {
+			// No callbacks or allocations: consume here and free exactly once, even
+			// for EOS or a malformed description. StopOnExit runs after release.
+			OH_AVCodecBufferAttr attr = {};
+			bool valid = buffer && OH_AVBuffer_GetBufferAttr(buffer, &attr) == AV_ERR_OK && attr.size >= 0;
+			if (valid && attr.size > 0) {
+				const uint8_t *addr = OH_AVBuffer_GetAddr(buffer);
+				const int32_t capacity = OH_AVBuffer_GetCapacity(buffer);
+				valid = addr && attr.offset >= 0 && capacity >= attr.offset &&
+				        attr.size <= capacity - attr.offset && peaks->append(*out, addr + attr.offset, attr.size);
+				if (valid) progress = Clock::now();
+			}
+			if (OH_AudioCodec_FreeOutputBuffer(codec, index) != AV_ERR_OK || !valid) return false;
+			output_done = (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) || peaks->column == peaks->columns;
+			continue;
+		}
+		if (buffer) {
+			OH_AVCodecBufferAttr attr = {};
+			if (OH_AVBuffer_GetBufferAttr(buffer, &attr) == AV_ERR_OK) {
+				const uint8_t *addr = OH_AVBuffer_GetAddr(buffer);
+				if (addr && attr.size > 0 && out->bytes.size() < kMaxDecodedBytes) {
+					const size_t at = out->bytes.size();
+					out->bytes.resize(at + static_cast<size_t>(attr.size));
+					std::memcpy(out->bytes.data() + at, addr + attr.offset,
+					            static_cast<size_t>(attr.size));
+				}
+				// EOS is a buffer flag, not an error code, tested as a bit because other
+				// flags may be OR-ed in.
+				if (attr.flags & AVCODEC_BUFFER_FLAGS_EOS)
+					output_done = true;
+			}
+		}
+
+		// Always release, including the EOS buffer: failing to free stalls the pipeline
+		// on the next query.
+		OH_AudioCodec_FreeOutputBuffer(codec, index);
+	}
+
+	// Stop explicitly: Destroy on a running codec is not defined to work.  The guard above also stops it,
+	// and stopping twice is harmless -- this line is kept because it documents the requirement where the
+	// requirement is met.
+	OH_AudioCodec_Stop(codec);
+	stopped.started = false;
+	return true;
+}
+
+/// What the probe found.
+struct ProbeResult {
+	bool ok = false;
+	/// True when the accepted configuration was reached with the callbacks already
+	/// installed, which is what the asynchronous loop needs.
+	bool async_ready = false;
+	/// True when the accepted configuration requested synchronous mode.
+	bool sync_mode = false;
+	/// A transcript of every attempt and its error code, so a failure on another device
+	/// is diagnosable without another build.
+	std::string note;
+};
+
+/// Ask the device which call order and mode it accepts.
+///
+/// Every attempt runs on its own freshly created codec.  Reusing one is not possible:
+/// a failed Configure leaves the handle rejecting subsequent calls with
+/// AV_ERR_INVALID_VAL (3), which is indistinguishable from a bad argument and made two
+/// earlier attempts look like RegisterCallback was the broken call.
+///
+/// `*chosen` receives the codec that is Configured and ready for Prepare.
+ProbeResult probe_configuration(CodecPtr *chosen, std::string const &mime, int32_t rate,
+                               int32_t channels, AsyncDecode *state) {
+	ProbeResult result;
+
+	// Build the configure format for one attempt.
+	auto make_format = [&](bool with_sync) -> OH_AVFormat * {
+		OH_AVFormat *f = OH_AVFormat_Create();
+		if (!f)
+			return nullptr;
+		if (with_sync)
+			OH_AVFormat_SetIntValue(f, OH_MD_KEY_ENABLE_SYNC_MODE, 1);
+		// OH_MD_KEY_CODEC_MIME is mandatory: without it Configure fails with
+		// AV_ERR_INVALID_VAL even though the MIME was already given to CreateByMime.
+		OH_AVFormat_SetStringValue(f, OH_MD_KEY_CODEC_MIME, mime.c_str());
+		if (rate > 0)
+			OH_AVFormat_SetIntValue(f, OH_MD_KEY_AUD_SAMPLE_RATE, rate);
+		if (channels > 0)
+			OH_AVFormat_SetIntValue(f, OH_MD_KEY_AUD_CHANNEL_COUNT, channels);
+		return f;
+	};
+
+	// Candidate 1 and 2: register on the fresh codec, then configure, preferring
+	// synchronous mode.
+	//
+	// Synchronous first, deliberately.  An earlier version assumed this device refused
+	// it -- the probe did report a refusal, but only because the callback struct it
+	// passed had a null member, which RegisterCallback rejects regardless of mode.  With
+	// a complete struct the decoder accepts synchronous mode, and the straight-line loop
+	// it allows is both shorter and immune to the handshake deadlocks the callback path
+	// can have.
+	for (const bool with_sync : {true, false}) {
+		CodecPtr fresh(OH_AudioCodec_CreateByMime(mime.c_str(), false), destroy_codec);
+		if (!fresh) {
+			result.note += "; create failed";
+			return result;
+		}
+
+		// install_callbacks supplies a non-null pointer for every member, which
+		// RegisterCallback requires.
+		std::string reg_error;
+		if (!install_callbacks(fresh.get(), state, &reg_error)) {
+			result.note += std::string("; reg") + (with_sync ? "+sync" : "+async")
+			             + "=" + reg_error;
+			continue;
+		}
+
+		FormatGuard format;
+		format.p = make_format(with_sync);
+		if (!format.p)
+			continue;
+
+		const OH_AVErrCode cfg = OH_AudioCodec_Configure(fresh.get(), format.p);
+		result.note += std::string("; reg") + (with_sync ? "+sync" : "+async")
+		             + "/cfg=" + std::to_string(static_cast<int>(cfg));
+		if (cfg != AV_ERR_OK)
+			continue;
+
+		result.ok = true;
+		result.async_ready = true;
+		result.sync_mode = with_sync;
+		*chosen = std::move(fresh);
+		return result;
+	}
+
+	// Candidate 3: configure first, then register.  Kept because the documented rule
+	// only requires registration to precede Prepare, so a device may well accept this
+	// and it is worth knowing which order actually worked.
+	{
+		CodecPtr fresh(OH_AudioCodec_CreateByMime(mime.c_str(), false), destroy_codec);
+		if (fresh) {
+			FormatGuard format;
+			format.p = make_format(false);
+			if (format.p) {
+				const OH_AVErrCode cfg = OH_AudioCodec_Configure(fresh.get(), format.p);
+				result.note += std::string("; cfg+reg/cfg=") + std::to_string(static_cast<int>(cfg));
+				if (cfg == AV_ERR_OK) {
+					std::string reg_error;
+					if (install_callbacks(fresh.get(), state, &reg_error)) {
+						result.ok = true;
+						result.async_ready = true;
+						result.sync_mode = false;
+						*chosen = std::move(fresh);
+						return result;
+					}
+					result.note += "/reg=" + reg_error;
+				}
+			}
+		}
+	}
+
+	return result;
+}
+
+/// Decode every sample of `track` into `out`.
+///
+/// `out_detected` is set as soon as an audio track is found, which keeps "this file
+/// has no audio" distinguishable from "the decode failed".  Returns false with `error`
+/// filled in when the platform refuses something.
+bool decode_track(OH_AVSource *source, OH_AVDemuxer *demuxer, uint32_t track,
+                  std::string const &mime, DecodedAudio *out, int64_t *out_detected,
+                  std::string *error) {
+	*out_detected = 1;
+
+	// The callbacks register a pointer into this, so it must outlive the decode.
+	AsyncDecode state;
+	state.demuxer = demuxer;
+	state.track = track;
+
+	CodecPtr codec(nullptr, destroy_codec);
+	const ProbeResult probe =
+		probe_configuration(&codec, mime, out->sample_rate, out->channels, &state);
+
+	if (!probe.ok) {
+		*error = "could not configure the decoder" + probe.note;
+		return false;
+	}
+	if (!probe.async_ready) {
+		*error = "the decoder accepted a configuration but no callbacks" + probe.note;
+		return false;
+	}
+	if (probe.sync_mode) {
+		// Synchronous mode is preferred where available: the pull loop is shorter than
+		// the callback handshake and cannot deadlock.  Both paths therefore exist, and
+		// which one runs is decided by what the device accepted.
+		return decode_sync(codec.get(), demuxer, track, out, error);
+	}
+
+	if (OH_AudioCodec_Prepare(codec.get()) != AV_ERR_OK) {
+		*error = "OH_AudioCodec_Prepare failed";
+		return false;
+	}
+
+	if (OH_AudioCodec_Start(codec.get()) != AV_ERR_OK) {
+		*error = "OH_AudioCodec_Start failed";
+		return false;
+	}
+
+	// Learn the real PCM layout now that the codec is running: nothing was requested,
+	// so the codec decides, and assuming a layout would produce noise whose cause is
+	// invisible downstream.
+	{
+		FormatGuard description;
+		description.p = OH_AudioCodec_GetOutputDescription(codec.get());
+		if (description.p) {
+			int32_t rate = 0, channels = 0, sample_format = SAMPLE_S16LE;
+			OH_AVFormat_GetIntValue(description.p, OH_MD_KEY_AUD_SAMPLE_RATE, &rate);
+			OH_AVFormat_GetIntValue(description.p, OH_MD_KEY_AUD_CHANNEL_COUNT, &channels);
+			OH_AVFormat_GetIntValue(description.p, OH_MD_KEY_AUDIO_SAMPLE_FORMAT, &sample_format);
+
+			if (rate > 0) out->sample_rate = rate;
+			if (channels > 0) out->channels = channels;
+
+			const char *name = "unknown";
+			if (!describe_sample_format(sample_format, &out->bytes_per_sample, &out->is_float,
+			                            &name)) {
+				*error = std::string("unsupported decoder output format: ") + name;
+				return false;
+			}
+		}
+	}
+
+	if (out->channels <= 0 || out->sample_rate <= 0) {
+		*error = "the decoder did not report a usable PCM layout";
+		return false;
+	}
+	(void)source;
+
+	{
+		std::unique_lock<std::mutex> lock(state.mutex);
+		// Bounded wait: a decoder that never delivers EOS must fail rather than hang the
+		// caller.  Two minutes is far longer than any file here needs and is still
+		// finite.
+		const bool finished = state.cv.wait_for(lock, std::chrono::seconds(120), [&] {
+			return state.output_done || state.failed;
+		});
+		if (!finished) {
+			*error = "the decoder did not finish within 120 s";
+			return false;
+		}
+		if (state.failed) {
+			*error = state.error;
+			return false;
+		}
+	}
+
+	out->bytes = std::move(state.bytes);
+
+	// Stop explicitly: Destroy on a running codec is not defined to work.
+	OH_AudioCodec_Stop(codec.get());
+	return true;
+}
+
+std::shared_ptr<DecodedAudio> decode_file(const char *filename, int64_t *out_tracks, StreamingPeaks *peaks, int source_fd = -1) {
+	if (out_tracks)
+		*out_tracks = 0;
+
+	// There is no path-based source constructor: the file is opened here and the
+	// descriptor handed over with offset 0 and the real size, since the header warns
+	// that anything else risks undiagnosable demux failures.
+	FdGuard fd;
+	fd.fd = source_fd >= 0 ? dup(source_fd) : open(filename, O_RDONLY);
+	if (fd.fd < 0)
+		return nullptr;
+
+	struct stat st = {};
+	if (fstat(fd.fd, &st) != 0 || st.st_size <= 0)
+		return nullptr;
+
+	SourceGuard source;
+	source.p = OH_AVSource_CreateWithFD(fd.fd, 0, static_cast<int64_t>(st.st_size));
+	if (!source.p)
+		return nullptr;
+
+	DemuxerGuard demuxer;
+	demuxer.p = OH_AVDemuxer_CreateWithSource(source.p);
+	if (!demuxer.p)
+		return nullptr;
+
+	uint32_t track = 0;
+	std::string mime;
+	int32_t track_rate = 0;
+	int32_t track_channels = 0;
+	if (!find_audio_track(source.p, &track, &mime, &track_rate, &track_channels))
+		return nullptr;   // no audio track; *out_tracks stays 0 so the caller can say so
+
+	// Selecting the track is mandatory before any read.
+	if (OH_AVDemuxer_SelectTrackByID(demuxer.p, track) != AV_ERR_OK)
+		return nullptr;
+
+	auto decoded = std::make_shared<DecodedAudio>();
+	decoded->sample_rate = track_rate > 0 ? track_rate : 0;
+	decoded->channels = track_channels > 0 ? track_channels : 0;
+
+	if (peaks) {
+		// Use the demuxed track format, including AAC codec configuration.
+		// Never fall back to the eager callback decoder for a long waveform.
+		FormatGuard format;
+		format.p = OH_AVSource_GetTrackFormat(source.p, track);
+		if (!format.p || !OH_AVFormat_SetIntValue(format.p, OH_MD_KEY_ENABLE_SYNC_MODE, 1) ||
+		    !OH_AVFormat_SetIntValue(format.p, OH_MD_KEY_AUDIO_SAMPLE_FORMAT, SAMPLE_S16LE))
+			return nullptr;
+		CodecPtr codec(OH_AudioCodec_CreateByMime(mime.c_str(), false), destroy_codec);
+		if (!codec || OH_AudioCodec_Configure(codec.get(), format.p) != AV_ERR_OK) return nullptr;
+		// The requested layout is the fallback until the first stream change.
+		decoded->bytes_per_sample = 2;
+		std::string error;
+		if (!decode_sync(codec.get(), demuxer.p, track, decoded.get(), &error, peaks) || !peaks->frames)
+			return nullptr;
+		return decoded;
+	}
+
+	// A local name for what has been *detected*, distinct from the out-parameter the
+	// caller reads: the caller must see 0 when the file has no audio track, whereas
+	// decode_track sets this to 1 to mean "a track was found but decoding failed".
+	int64_t detected = 0;
+	std::string error;
+	if (!decode_track(source.p, demuxer.p, track, mime, decoded.get(), &detected, &error))
+		throw agi::AudioProviderError(std::string("AVCodec: ") + error);
+	if (out_tracks)
+		*out_tracks = detected;
+
+	if (decoded->bytes.empty())
+		throw agi::AudioDataNotFound("AVCodec produced no audio samples");
+	return decoded;
+}
+
+} // namespace
+
+bool DecodeAVCodecPeaks(int fd, int duration_ms, int columns, float *values) {
+	if (fd < 0 || !values || duration_ms < 1 || duration_ms > 900000 || columns < 1 || columns > 180000)
+		return false;
+	std::fill_n(values, columns * 2, 0.0f);
+	StreamingPeaks peaks{duration_ms, columns, values};
+	return decode_file(nullptr, nullptr, &peaks, fd) != nullptr;
+}
+
+std::unique_ptr<agi::AudioProvider> CreateAVCodecAudioProvider(agi::fs::path const &path,
+                                                              int64_t *out_tracks) {
+	auto decoded = decode_file(path.string().c_str(), out_tracks, nullptr);
+	if (!decoded) return nullptr;
+	return std::make_unique<DecodedPCMProvider>(std::move(decoded));
+}
+
+#endif // AGI_HAVE_MEDIA_STACK

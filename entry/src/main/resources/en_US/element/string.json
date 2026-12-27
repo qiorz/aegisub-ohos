@@ -1,0 +1,100 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Aegisub subtitle editor core"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Aegisub on OHOS"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Aegisub"
+    },
+    {
+      "name": "perm_read_media_reason",
+      "value": "Required to open subtitle scripts stored in your files."
+    },
+    {
+      "name": "perm_write_media_reason",
+      "value": "Required to save edited subtitle scripts."
+    },
+    {
+      "name": "settings_title",
+      "value": "Settings"
+    },
+    {
+      "name": "settings_language",
+      "value": "Language"
+    },
+    {
+      "name": "settings_language_system",
+      "value": "Follow the system"
+    },
+    {
+      "name": "settings_language_en",
+      "value": "English"
+    },
+    {
+      "name": "settings_language_zh",
+      "value": "Simplified Chinese"
+    },
+    {
+      "name": "settings_editor",
+      "value": "Editing"
+    },
+    {
+      "name": "settings_autosave",
+      "value": "Save automatically"
+    },
+    {
+      "name": "settings_autosave_every",
+      "value": "every %s"
+    },
+    {
+      "name": "settings_autosave_never",
+      "value": "Never"
+    },
+    {
+      "name": "settings_undo",
+      "value": "History"
+    },
+    {
+      "name": "settings_undo_limit",
+      "value": "Undo steps to keep"
+    },
+    {
+      "name": "settings_timing",
+      "value": "Timing"
+    },
+    {
+      "name": "settings_start_audio",
+      "value": "Start playback with audio"
+    },
+    {
+      "name": "settings_audio_follows",
+      "value": "Audio follows the video"
+    },
+    {
+      "name": "settings_close",
+      "value": "Close"
+    },
+    {
+      "name": "settings_reset",
+      "value": "Reset to defaults"
+    },
+    {
+      "name": "settings_saved",
+      "value": "Settings saved"
+    },
+    {
+      "name": "settings_could_not_save",
+      "value": "Could not save settings: %s"
+    },
+    {
+      "name": "settings_file",
+      "value": "Stored in %s"
+    }
+  ]
+}

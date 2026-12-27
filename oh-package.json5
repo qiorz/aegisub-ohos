@@ -1,0 +1,8 @@
+{
+  "modelVersion": "5.0.0",
+  "description": "Aegisub on HarmonyOS -- native subtitle core plus an ArkTS/ArkUI front end.",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hypium": "1.0.19"
+  }
+}

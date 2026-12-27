@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Aegisub subtitle editor core"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Aegisub"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Aegisub"
+    },
+    {
+      "name": "perm_read_media_reason",
+      "value": "Required to open subtitle scripts stored in your files."
+    },
+    {
+      "name": "perm_write_media_reason",
+      "value": "Required to save edited subtitle scripts."
+    }
+  ]
+}

@@ -1,0 +1,100 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Aegisub 字幕编辑器内核"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "鸿蒙版 Aegisub"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Aegisub"
+    },
+    {
+      "name": "perm_read_media_reason",
+      "value": "需要该权限才能打开你文件中的字幕脚本。"
+    },
+    {
+      "name": "perm_write_media_reason",
+      "value": "需要该权限才能保存编辑过的字幕脚本。"
+    },
+    {
+      "name": "settings_title",
+      "value": "设置"
+    },
+    {
+      "name": "settings_language",
+      "value": "语言"
+    },
+    {
+      "name": "settings_language_system",
+      "value": "跟随系统"
+    },
+    {
+      "name": "settings_language_en",
+      "value": "English"
+    },
+    {
+      "name": "settings_language_zh",
+      "value": "简体中文"
+    },
+    {
+      "name": "settings_editor",
+      "value": "编辑"
+    },
+    {
+      "name": "settings_autosave",
+      "value": "自动保存"
+    },
+    {
+      "name": "settings_autosave_every",
+      "value": "每 %s"
+    },
+    {
+      "name": "settings_autosave_never",
+      "value": "从不"
+    },
+    {
+      "name": "settings_undo",
+      "value": "历史记录"
+    },
+    {
+      "name": "settings_undo_limit",
+      "value": "保留的撤销步数"
+    },
+    {
+      "name": "settings_timing",
+      "value": "对时"
+    },
+    {
+      "name": "settings_start_audio",
+      "value": "开始时自动播放音频"
+    },
+    {
+      "name": "settings_audio_follows",
+      "value": "音频跟随视频"
+    },
+    {
+      "name": "settings_close",
+      "value": "关闭"
+    },
+    {
+      "name": "settings_reset",
+      "value": "恢复默认"
+    },
+    {
+      "name": "settings_saved",
+      "value": "设置已保存"
+    },
+    {
+      "name": "settings_could_not_save",
+      "value": "无法保存设置：%s"
+    },
+    {
+      "name": "settings_file",
+      "value": "保存在 %s"
+    }
+  ]
+}
