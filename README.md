@@ -1,139 +1,106 @@
-# Aegisub on HarmonyOS
+# Aegisub for HarmonyOS
 
-把 [Aegisub](https://aegisub.org/)（BSD-3-Clause）的字幕内核移植到 HarmonyOS NEXT / OpenHarmony，
-并用 ArkTS + ArkUI 重写界面。
+在鸿蒙平板上，一边看视频、听对白，一边校对 ASS 字幕。选中一行，视频和波形就会定位到这一句；改好文字或时间轴，按 `Enter` 继续下一句。
 
-**核心判断**：Aegisub = `libaegisub`（14k 行，零 wxWidgets）+ `src/`（67k 行，深度绑定 wxWidgets 3.2）。
-HarmonyOS 没有 wxWidgets 后端，因此 **UI 只能重写，内核可以直接复用**。本仓库就是这条路线的工作实现。
+这是基于 [Aegisub 3.5.0](https://github.com/TypesettingTools/Aegisub) 的**非官方鸿蒙原生移植**。项目复用 C++ 字幕内核，用 ArkTS 和 ArkUI 重写工作台，优先适配横屏、键盘和鼠标。当前版本适合日常校对与打轴，尚未覆盖桌面版的全部功能。
 
-- 可行性评估、依赖矩阵、分阶段工作量 → [docs/PORTING.md](docs/PORTING.md)
-- 设计决策与 wxWidgets 替代方案 → [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+[快速上手](#快速上手) · [快捷键](#快捷键) · [真机验证](#真机验证) · [开发与构建](#开发与构建)
 
----
+![鸿蒙平板上的 Aegisub 工作台：左侧为字幕预览，右侧为音频波形，下方为当前行编辑器和字幕表格](docs/assets/workbench.png)
 
-## 当前状态
+*内置示例的早期工作台截图。视频画面来自 [Big Buck Bunny](https://peach.blender.org/)，© 2008 Blender Foundation，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。*
 
-**已在 HarmonyOS 2in1 模拟器上完整跑通**（`MateBook Pro`，x86_64，HarmonyOS 7.0.0 / API 26）：
+## 快速上手
 
-- 原生内核产出 arm64-v8a 与 x86_64 两种 ABI 的 `libaegisub_ohos.so`
-- 设备上运行 **220 项**字幕内核与 UI 行为检查，**全部通过**
-- HAP 本地签名 → 安装 → 启动成功，**ArkTS 通过 NAPI 加载内核并读到版本号**
+如果拿到的是 **未签名 HAP**，请先使用适用于目标设备的 HarmonyOS 调试证书和 Profile 签名，再安装到真机或模拟器。未签名包不能直接安装。
 
-```
-A0a361/Aegisub: [agi/options] New Options object
-A0a361/Aegisub: [agi/io/open/file] "/data/storage/el2/base/haps/entry/files/aegisub/config.json"
-A0a361/Aegisub: Aegisub core 3.5.0-ohos.1 ready     <- 由 ArkTS 的 core.version 打印
-A0a361/Aegisub: content loaded
-```
+第一次使用可以点 **示例**，不需要准备自己的视频。要校对已有字幕，按下面的顺序操作：
 
-界面截图：[docs/screenshots/app-running.jpeg](docs/screenshots/app-running.jpeg)
+1. **打开字幕和视频。** 点 **打开 ASS** 选择 `.ass` 或 `.ssa`，再点 **打开视频** 选择对应影片。也可以新建空稿。
+2. **听一句，改一句。** 在表格中选行，点 **试听本行**。可以改文字、起止时间、角色和样式，或切换对白与注释。用 `\N` 强制换行，时间可填 `0:00:01.20` 或 `1.2`。
+3. **在波形上对齐时间。** 点击时间尺定位，鼠标左键标起点、右键标终点。按 `Enter` 提交整句并前进；在末行按 `Enter` 会续一条空行，最后一句可直接保存。
+4. **调整字体。** 打开 **样式 / 字体**，选择设备字体，预览后应用。更改会影响所有引用该样式的行。比如中英文分别使用 `Default` 和 `Secondary` 时，只改 `Default` 就能保留英文样式。
+5. **保存编辑版。** 首次保存请选一个新文件名，之后 `Ctrl+S` 写回该副本。重新打开磁盘文件后，它又会作为受保护的原稿导入。
 
-| 能力 | 状态 |
-|---|---|
-| ASS / SSA / SRT / MicroDVD / Encore / TranStation / TXT 解析 | ✅ 复用上游解析器，设备上验证 |
-| 编码自动识别（UTF-8/16/32 BOM、GB18030 等经 iconv） | ✅ 设备上验证 5 种编码 |
-| AssFile / AssDialogue / AssStyle / AssOverride 内存模型 | ✅ 上游原样编译 |
-| 行级编辑、增删行、平移/缩放时间、排序、去标签、合并/拆分 | ✅ 设备上验证 |
-| 字符统计（自实现的字素簇切分，见下） | ✅ 设备上验证 |
-| 序列化到内存 / 文件（含 SRT 导出） | ✅ 设备上验证 |
-| NAPI 模块（24 个导出函数）+ ArkTS 门面（含撤销/重做） | ✅ HAP 中验证加载 |
-| 多选、剪贴板、查找替换、样式管理器、时间轴工具 | ✅ 内核 92 项检查 + UI 截图 |
-| **标签高亮编辑器**（复用上游词法，非重写） | ✅ 内核 75 项检查 + 换算自检 8/8 |
-| 视频预览、音频波形、字幕渲染预览、自动化脚本 | ⏳ P2–P4 |
+> **保留样式请保存为 ASS。** 导出 SRT 只保留对白和时间，不保留字体、颜色、定位等 ASS 信息，也不代替保存工程。
 
-> **一条命令复现全部设备验证**：
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File scripts/device-verify.ps1
-> ```
-> 它会构建 → 跑设备探针 → 跑内核端到端检查 → 打包 → 签名 → 安装 → 启动 → 读 hilog → 截图 → 给出结论。
+## 快捷键
 
-### 一个必须知道的平台事实
+| 焦点 | 按键 | 操作 |
+| --- | --- | --- |
+| 工作台 | `Ctrl+O` / `Ctrl+N` | 打开字幕 / 新建空稿 |
+| 工作台 | `Ctrl+S` / `Ctrl+Shift+S` | 保存 / 另存为 |
+| 工作台 | `Ctrl+F` | 查找替换 |
+| 工作台 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
+| 工作台 | `Ctrl+Space` | 播放 / 暂停 |
+| 字幕表格 | `↑` / `↓` / `Enter` | 上一行 / 下一行 / 进入编辑框 |
+| 文本编辑框 | `Enter` | 确认并进入下一句 |
+| 波形区 | `I` / `O` | 将当前播放位置标为起点 / 终点 |
+| 波形区 | `Space` / `S` | 试听本行 |
+| 波形区 | `←` / `→` | 后退 / 前进 40 毫秒，并非逐帧定位 |
 
-**HarmonyOS 打包的 ICU 没有断字（break iteration）数据。** 设备实测：`ubrk_open()` 对
-character/word/line/sentence 全部返回 `U_MISSING_RESOURCE_ERROR`，连 `root` locale 也是；
-而 `u_charType`、大小写折叠、转换器都正常工作。
+## 文件、字体与恢复
 
-所以端口**自己实现了 UAX #29 的扩展字素簇切分**（`native/port/unicode_ohos.cpp`），
-字符统计与卡拉OK匹配都基于它，设备上已验证：组合符号、中文、ZWJ emoji 序列、CRLF 均正确。
+- **原稿保护**：优先使用 UTF-8，另支持带 BOM 的 UTF-16/32。标准样式、`Comment` 事件和手写覆盖标签可随 ASS 保存；分号注释、桌面工程属性和非标准段不保证原样保留。
+- **缺失字体**：设备没有原稿指定的字体时，界面会提示预览所用的替代字体。仅预览不会改写原字体名，不同设备上的字宽和换行可能不同。
+- **草稿恢复**：文件名旁的圆点表示有未保存修改。应用每 30 秒及页面隐藏时检查是否需要备份，包含未提交的编辑。恢复时打开独立副本，不自动覆盖原稿。
+- **媒体与空间**：播放器和波形任务只读访问授权视频，不把整段视频复制到沙箱。关闭窗口和下次冷启动时清理应用生成的临时文件，保留草稿与偏好。媒体授权过期后需要重新选择视频。
 
-逐项证据与 15+ 个构建/运行期问题的根因见 [docs/STATUS.md](docs/STATUS.md)。
+## 真机验证
 
----
+在 HarmonyOS 7.0（API 26）的 QXS-W00 平板上，使用两组真实中英字幕测试了视频定位、波形、换字体、保存和重开。
 
-## 目录结构
+| 视频源 | 字幕事件 | 渲染抽检 | 记录 |
+| --- | ---: | ---: | --- |
+| 1080p MP4 · H.264 / AAC | 210 | 105 个双语时段 | [双语校对与保存](docs/REAL-PROJECT-CHECK.md) |
+| 4K MKV · VP9 / Opus | 129 | 64 个双语时段 + 1 个五行中文时段 | [4K 播放与缓存回收](docs/4K-CACHE-CHECK.md) |
 
-```
-aegisub-ohos/
-├── native/
-│   ├── CMakeLists.txt       交叉编译入口（aegisub_core → libaegisub_ohos.so）
-│   ├── compat/incl/         wxWidgets 兼容层（约 700 行，只覆盖非 GUI 需求）
-│   ├── port/                OHOS 替换实现（日志、编码检测、内存读取、序列化、生成副本）
-│   ├── api/                 扁平 C ABI + NAPI 模块
-│   ├── libaegisub/ core/    ← 由 scripts/sync-upstream.ps1 从上游同步
-│   └── probe/               工具链与兼容层冒烟测试
-├── entry/                   DevEco 模块：ArkTS 前端 + 原生构建桥
-├── scripts/                 依赖获取、上游同步、副本生成、构建、冒烟测试
-└── docs/                    移植评估与架构说明
-```
+原稿和保存后重开的副本都在每个时段的中点抽检，未发现空帧、触边或疑似双语重叠。4K 样片约 1.11 GB，打开前后应用缓存目录均为 15 KiB。这里的 **4K 指输入视频分辨率**，预览按窗口缩放；抽检不代表逐帧验证或持续播放性能测试。
 
----
+### 当前限制
 
-## 快速开始
+- 可选择 MP4、MKV、MOV 和 M4V，实际解码取决于设备和系统媒体服务。波形目前限 **15 分钟以内**的可解码媒体，更长的视频仍可使用时间轴。
+- 多音轨切换、精确逐帧打轴、复杂特效和嵌入字体的完整兼容性尚未验证。当前工作台不提供 Lua 自动化或视频压制。
 
-前置：DevEco Studio（自带 OHOS SDK、CMake 3.28、Ninja），以及一份 Aegisub 3.5.0 源码树。
+## 开发与构建
 
-```powershell
-# 1) Boost 头文件
-#    本机对 boost.org / raw.githubusercontent.com 不可达，只能走 GitHub 代理
-#    （约 40-70 KB/s，89.5 MB 需 30-40 分钟）。脚本是"带响应校验的续传"：
-#    只接受 HTTP 206，并在写入后立即校验 xz magic，可安全中断/重跑。
-powershell -ExecutionPolicy Bypass -File scripts/fetch-boost.ps1
-#    想让它无人值守跑完，另开一个窗口放看门狗：
-#    powershell -ExecutionPolicy Bypass -File scripts/finish-boost.ps1
+界面通过 N-API 调用 Aegisub 内核。视频由系统 AVPlayer 播放，音频经 AVCodec 解码后按时间区间提取波形峰值，字幕由 libass 渲染并叠加到预览上。
 
-# 2) 同步上游源码（默认从 C:\Users\<你>\Downloads\Aegisub-3.5.0\Aegisub-3.5.0 读取）
-powershell -ExecutionPolicy Bypass -File scripts/sync-upstream.ps1
-#    自定义路径： -Source "D:\src\Aegisub-3.5.0"
+| 目录 | 内容 |
+| --- | --- |
+| [entry/src/main/ets](entry/src/main/ets) | ArkUI 工作台、编辑会话、文件读写与恢复 |
+| [native/api](native/api) | C 接口、N-API 绑定、媒体解码与字幕渲染 |
+| [native/port](native/port) | 上游代码的平台适配、编码处理和 ASS 序列化 |
+| [scripts](scripts) | 同步上游、依赖构建及回归测试 |
 
-# 3) 生成最小改动副本（ass_file.cpp / ass_style.cpp / ass_file.h）
-powershell -ExecutionPolicy Bypass -File scripts/gen-forks.ps1
+### 从源码准备工程
 
-# 4) 工具链与兼容层冒烟测试（不依赖 Boost 的部分先跑通）
-powershell -ExecutionPolicy Bypass -File scripts/probe-native.ps1
+> 仓库不包含完整的上游源码和第三方构建产物。部分第三方库的本地 CMake 工程也在 Git 忽略目录中，干净克隆后需要另行准备，以下不是一键构建脚本。
 
-# 5) 构建原生内核
-powershell -ExecutionPolicy Bypass -File scripts/build-native.ps1
-#    -> native/build/arm64-v8a/libaegisub_ohos.so
-#    -> native/build/arm64-v8a/libaegisub_core.a
+1. 准备 Windows、PowerShell、Python 3、DevEco Studio 及 HarmonyOS SDK / Native 工具链。建议使用纯英文工程路径。
+2. 准备 Aegisub 3.5.0 源码树，使用下面的命令同步。将示例路径替换为包含 `meson.build` 的上游根目录。
 
-# 6) DevEco Studio 打开本目录 → 签名 → 运行到设备/模拟器
+   ```powershell
+   pwsh -File scripts/sync-upstream.ps1 -Source "D:\src\Aegisub-3.5.0"
+   ```
+
+3. 准备 Boost 头文件，并按 [原生构建配置](native/CMakeLists.txt) 为 `arm64-v8a` 和 `x86_64` 分别构建 FreeType、HarfBuzz、FriBidi，再构建 libass。依赖脚本位于 `scripts/build-*.ps1`。
+4. 在 DevEco Studio 打开仓库根目录，完成依赖同步，配置自己的签名，构建并运行 `entry` 模块。不要提交个人证书、私钥、密码或签名配置。
+
+### 运行测试
+
+在仓库根目录使用 Node.js 24 运行主机测试：
+
+```sh
+node --test scripts/test-history.mjs scripts/test-subtitle-text.mjs scripts/test-media-cache.mjs
 ```
 
----
+主机测试覆盖编辑历史、时间转换、字幕导出、保存策略及缓存清理，不替代原生解码和渲染测试。调试包可在打开字幕后点击 **检查字幕**，检查当前稿件的时段渲染与编辑往返。
 
-## 原生接口速览
+更多背景：[移植设计](docs/PORTING.md) · [架构说明](docs/ARCHITECTURE.md)。早期文档记录的是当时的实现，当前能力以本页和真机记录为准。
 
-ArkTS 侧：
+## 反馈与许可
 
-```typescript
-import { AegisubCore } from './core/AegisubCore';
+欢迎提交 Issue。请附上设备型号、系统版本、复现步骤和预期结果。遇到渲染问题时，请尽量提供脱敏后的最小 ASS 片段、字体名及问题时间点；播放问题请注明封装格式、编码和分辨率。
 
-const core = AegisubCore.instance();
-core.openFile('/data/.../subtitle.ass');   // 自动识别编码
-core.setLineText(0, '{\\i1}Hello{\\i0}');
-core.shiftTimes(500);
-core.stripTags();
-core.save();                               // 或 save('.../out.srt')
-const s = core.summary();                  // 行数、样式数、字符数、分辨率
-```
-
-C 侧（`native/api/agi_core_c_api.h`）：`agi_doc_load` / `agi_doc_line_set_text` /
-`agi_doc_shift_times` / `agi_doc_serialize` / … 全部为不透明句柄 + POD 结构体，
-异常一律转成状态码，绝不跨边界抛出。
-
----
-
-## 许可
-
-Aegisub 采用 BSD-3-Clause。本仓库的适配层同样采用 BSD-3-Clause；上游源码由脚本从本地
-源码树同步，不随本仓库分发。发布 HAP 时须随包附带 Aegisub 的 `LICENCE` 并在"关于"页署名。
+本项目与 Aegisub 官方团队无隶属关系。Aegisub 上游及本仓库适配层采用 BSD-3-Clause 许可。libass、FreeType、HarfBuzz、FriBidi、Boost 等依赖分别遵循各自的许可。分发二进制包时，请保留相应的版权声明与许可文本。
