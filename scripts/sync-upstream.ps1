@@ -10,7 +10,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Source = "C:\Users\Lenovo\Downloads\Aegisub-3.5.0\Aegisub-3.5.0",
+    [Parameter(Mandatory = $true)][string]$Source,
     [switch]$Force
 )
 
@@ -181,5 +181,4 @@ foreach ($rel in $replacedHeaders) {
 $n1 = (Get-ChildItem $libDst -Recurse -File | Measure-Object).Count
 $n2 = (Get-ChildItem $coreDst -Recurse -File | Measure-Object).Count
 Write-Host "synced libaegisub: $n1 files, core: $n2 files"
-
 

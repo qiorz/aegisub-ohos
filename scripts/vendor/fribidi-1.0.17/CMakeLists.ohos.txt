@@ -1,0 +1,98 @@
+# FriBidi for OHOS, built from the bundled source with our own config header.
+#
+# ## Why this is hand-written rather than the upstream build
+#
+# FriBidi ships autotools and Meson, and OHOS has neither on the host.  Its library is 18
+# standalone C files with one generated header, so a three-line configure step and an explicit
+# source list is both smaller and more auditable than porting a build system.
+#
+# ## Why the generated header is written out rather than substituted
+#
+# Upstream's `fribidi-config.h.in` is a string-substitution template for autotools.  Two of its
+# fields (`PACKAGE`, `PACKAGE_NAME`) are not defined in a Meson build at all, so substituting it
+# blindly would leave them empty and quietly produce a library reporting an empty name.  The
+# values below are the real ones for 1.0.17 and the interface version is FriBidi's own current
+# one; they are written out so that a wrong value is a visible edit rather than an empty string.
+#
+# ## What is left out
+#
+# `fribidi-main` (the command-line utility) and the test programs.  libass uses the library only,
+# and the utility needs getopt and a locale layer that would each be another thing to port.
+
+cmake_minimum_required(VERSION 3.16)
+project(fribidi_ohos LANGUAGES C)
+
+set(FRIBIDI_VERSION "1.0.17")
+
+# Set by the wrapper in ../fribidi-build, because `include()` leaves CMAKE_CURRENT_SOURCE_DIR
+# pointing at this file's directory rather than at the wrapper's, so a path built from that
+# variable would resolve inside the upstream tree.
+if(NOT DEFINED FRIBIDI_SOURCE_DIR)
+    set(FRIBIDI_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
+# ---------------------------------------------------------------------------
+# The generated configuration header
+# ---------------------------------------------------------------------------
+set(GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${GENERATED_DIR}")
+
+file(WRITE "${GENERATED_DIR}/fribidi-config.h"
+"/* Generated for the OHOS port.  See CMakeLists.txt for why this is written out. */
+#ifndef FRIBIDI_CONFIG_H
+#define FRIBIDI_CONFIG_H
+#define FRIBIDI \"1.0.17\"
+#define FRIBIDI_NAME \"GNU FriBidi\"
+#define FRIBIDI_BUGREPORT \"https://github.com/fribidi/fribidi/issues/new\"
+#define FRIBIDI_VERSION \"1.0.17\"
+#define FRIBIDI_MAJOR_VERSION 1
+#define FRIBIDI_MINOR_VERSION 0
+#define FRIBIDI_MICRO_VERSION 17
+#define FRIBIDI_INTERFACE_VERSION 4
+#define FRIBIDI_INTERFACE_VERSION_STRING \"4\"
+#define FRIBIDI_SIZEOF_INT 4
+#define FRIBIDI_MSVC_BUILD_PLACEHOLDER
+#endif /* FRIBIDI_CONFIG_H */
+")
+
+# ---------------------------------------------------------------------------
+# The library
+# ---------------------------------------------------------------------------
+file(GLOB FRIBIDI_SOURCES "${FRIBIDI_SOURCE_DIR}/lib/*.c")
+
+add_library(fribidi STATIC ${FRIBIDI_SOURCES})
+
+target_include_directories(fribidi
+    PUBLIC "${FRIBIDI_SOURCE_DIR}/lib"
+    PRIVATE "${GENERATED_DIR}"
+)
+
+# `fribidi-config.h` is included as <fribidi-config.h> from inside lib/, so the generated
+# directory has to come first or the build would find nothing and fail on a missing header.
+target_include_directories(fribidi BEFORE PUBLIC "${GENERATED_DIR}")
+
+set_target_properties(fribidi PROPERTIES
+    C_STANDARD 99
+    POSITION_INDEPENDENT_CODE ON
+)
+
+# `HAVE_CONFIG_H` is what makes `common.h` include `config.h` at all -- without it the generated
+# header is compiled into nothing and `HAVE_STRINGIZE` never arrives, which is exactly how the
+# first attempt failed.  Defining it here rather than relying on the header being found keeps the
+# two facts together.
+target_compile_definitions(fribidi PRIVATE HAVE_CONFIG_H=1)
+
+# What the library actually needs from `config.h`.  An empty file was tried first and failed on
+# `HAVE_STRINGIZE`: upstream errors out rather than falling back, so the define is required rather
+# than optional.  clang has the operator, so it is simply true here.
+#
+# `DONT_HAVE_FRIBIDI_UNICODE_VERSION_H` must NOT be defined, and used to be.  It was added when
+# `fribidi-unicode-version.h` did not exist yet, and it makes the library report its Unicode
+# version as "unknown" -- a worse answer than the real one, and one that
+# `native/probe/fribidi_checks.cpp` prints.  Editing the generated `config.h` by hand is not
+# enough: this file rewrites it on every configure, so the define has to be gone from here.
+file(WRITE "${FRIBIDI_SOURCE_DIR}/lib/config.h"
+"/* Generated for the OHOS port; see CMakeLists.ohos.txt. */
+#define HAVE_STRINGIZE 1
+")
+target_include_directories(fribidi PRIVATE "${GENERATED_DIR}")

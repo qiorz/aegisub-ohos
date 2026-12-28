@@ -4,7 +4,7 @@ import { fileIo } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { taskpool } from '@kit.ArkTS';
 import { KeyCode } from '@kit.InputKit';
-import { decodePeaks, checkedFrame } from './DeckTasks';
+import { decodePeaks, checkedFrame, waveColumns } from './DeckTasks';
 
 const waves = new taskpool.SequenceRunner();
 const MINT = '#44D5BD';
@@ -58,6 +58,8 @@ export struct MediaDeck {
   private waveW: number = 0;
   private waveH: number = 0;
   private peaks: Float32Array = new Float32Array(0);
+  private waveBusy: boolean = false;
+  private pendingWave: number = -1;
   private left: number = 0;
   private span: number = 12000;
 
@@ -82,6 +84,7 @@ export struct MediaDeck {
     this.until = -1;
     this.target = -1;
     this.peaks = new Float32Array(0);
+    this.pendingWave = -1;
     const player = this.player;
     const file = this.file;
     this.player = undefined;
@@ -121,12 +124,14 @@ export struct MediaDeck {
     }
   }
 
-  private fail(id: number): void {
+  private fail(id: number, code: number = 0): void {
     if (id !== this.generation) { return; }
     this.disconnect();
     this.failed = true;
-    this.status = '媒体不可用';
-    this.onMessage('无法播放，请检查本地文件及视频编码');
+    this.status = code === 5400106 ? '不支持此格式' : '媒体不可用';
+    this.duration = 0;
+    this.onMessage(code === 5400106 ? '当前设备不支持此媒体规格。可换用 H.264 / AAC 的 MP4，字幕仍可编辑。' :
+      '无法播放，请检查本地文件及视频编码');
     this.paint();
   }
 
@@ -144,7 +149,7 @@ export struct MediaDeck {
       const size = fileIo.statSync(file.fd).size;
       p.on('error', (error) => {
         hilog.error(0xA361, 'Aegisub', 'player error %{public}d', error.code);
-        this.fail(id);
+        this.fail(id, error.code);
       });
       p.on('videoSizeChange', (width: number, height: number) => {
         if (id === this.generation && width > 0 && height > 0) {
@@ -165,6 +170,7 @@ export struct MediaDeck {
             this.invalidateFrame();
             this.ready = true;
             this.span = Math.min(this.span, this.duration);
+            this.left = Math.min(this.left, this.duration - this.span);
             this.paint();
             hilog.info(0xA361, 'Aegisub', 'player prepared %{public}dx%{public}d duration=%{public}d',
               p.width, p.height, this.duration);
@@ -199,21 +205,29 @@ export struct MediaDeck {
   }
 
   private async envelope(id: number): Promise<void> {
-    // The worker reads only audio and retains no PCM. Bound by time, not video bitrate.
-    if (this.duration > 900000) {
+    const columns = waveColumns(this.duration);
+    if (!columns) {
       this.status = '长片 · 仅时间轴';
       return;
     }
     this.status = '生成波形…';
+    // A synchronous codec call cannot be preempted. Queue only the newest switch.
+    if (this.waveBusy) { this.pendingWave = id; return; }
+    this.waveBusy = true;
     try {
-      const columns = Math.min(180000, Math.max(1000, Math.ceil(this.duration / 4)));
       const data = await waves.execute(new taskpool.Task(decodePeaks, this.source, this.duration, columns)) as Float32Array;
       if (id !== this.generation) { return; }
+      if (!data || data.length !== 2 * columns) { throw new Error('Invalid waveform'); }
       this.peaks = data;
       this.status = '音频波形';
       this.paint();
     } catch {
       if (id === this.generation) { this.status = '无波形 · 仅时间轴'; }
+    } finally {
+      this.waveBusy = false;
+      const next = this.pendingWave;
+      this.pendingWave = -1;
+      if (this.active && next === this.generation) { this.envelope(next); }
     }
   }
 
@@ -276,7 +290,7 @@ export struct MediaDeck {
     } else if (args[0] === 'line' || args[0] === 'play') {
       if (!this.source || this.failed) {
         this.locate(Math.max(0, this.startMs));
-        this.onMessage('请先载入视频');
+        this.onMessage(this.failed ? '媒体不可用，请换用本机支持的视频' : '请先载入视频');
         return;
       }
       if (args[0] === 'line') {
@@ -476,7 +490,8 @@ export struct MediaDeck {
     Button(label === '播放' && this.running ? '暂停' : label, { type: ButtonType.Normal })
       .fontSize(12).fontColor(accent ? Color.Black : Color.White)
       .backgroundColor(accent ? MINT : '#253344').borderRadius(5)
-      .height(28).padding({ left: 9, right: 9 }).onClick(action)
+      .height(28).layoutWeight(label === '+' || label === '−' ? 1 : 1.6)
+      .padding({ left: 1, right: 1 }).onClick(action)
   }
 
   build() {
@@ -510,10 +525,11 @@ export struct MediaDeck {
 
       Column({ space: 7 }) {
         Row({ space: 10 }) {
-          Text(this.status).fontSize(12).fontColor(MINT).maxLines(1)
-          Blank()
-          Text(stamp(this.cursorMs)).fontSize(15).fontColor(Color.White).fontWeight(FontWeight.Medium)
-          Text('/  ' + stamp(this.duration)).fontSize(12).fontColor(DIM)
+          Text(this.status).fontSize(12).fontColor(MINT).maxLines(1).layoutWeight(1)
+          Text(stamp(this.cursorMs)).fontSize(this.boxW < 228 ? 12 : 15).fontColor(Color.White).fontWeight(FontWeight.Medium)
+          if (this.boxW >= 165) {
+            Text('/  ' + stamp(this.duration)).fontSize(12).fontColor(DIM)
+          }
         }
         .width('100%').height(20)
 
@@ -523,6 +539,17 @@ export struct MediaDeck {
             this.waveW = this.ctx.width;
             this.waveH = this.ctx.height;
             this.paint();
+          })
+          .onAreaChange((_, area) => {
+            this.waveW = Number(area.width);
+            this.waveH = Number(area.height);
+            this.paint();
+          })
+          .onTouch((e: TouchEvent) => {
+            if (e.source !== SourceType.TouchScreen || e.type !== TouchType.Up || !this.waveW ||
+              !e.changedTouches.length) { return; }
+            const fraction = Math.max(0, Math.min(1, e.changedTouches[0].x / this.waveW));
+            this.control('seek:' + (this.left + this.span * fraction));
           })
           .onMouse((e: MouseEvent) => {
             if (e.action !== MouseAction.Press || !this.waveW) { return; }
@@ -535,20 +562,22 @@ export struct MediaDeck {
           })
           .onKeyEvent((e: KeyEvent) => this.keyboard(e))
 
-        Row({ space: 6 }) {
+        Row({ space: this.boxW < 228 ? 3 : 6 }) {
           this.deckButton('播放', () => this.control('play'), true)
-          this.deckButton('试听本行', () => this.control('line'))
+          this.deckButton(this.boxW < 228 ? '试听' : '试听本行', () => this.control('line'))
           this.deckButton('停止', () => this.control('stop'))
-          Blank()
           this.deckButton('−', () => this.zoom(2))
           this.deckButton('+', () => this.zoom(0.5))
         }
         .width('100%')
         Row({ space: 8 }) {
-          Text('左键 / I  起点  ' + stamp(this.startMs)).fontSize(11).fontColor(MINT)
-          Text('右键 / O  终点  ' + stamp(this.endMs)).fontSize(11).fontColor('#FFA77C')
-          Blank()
-          Text('点刻度定位').fontSize(11).fontColor(DIM).maxLines(1)
+          Text((this.boxW < 228 ? 'I ' : '左键 / I  起点  ') + stamp(this.startMs))
+            .fontSize(11).fontColor(MINT).layoutWeight(1).maxLines(1)
+          Text((this.boxW < 228 ? 'O ' : '右键 / O  终点  ') + stamp(this.endMs))
+            .fontSize(11).fontColor('#FFA77C').layoutWeight(1).maxLines(1)
+          if (this.boxW >= 250) {
+            Text('点刻度定位').fontSize(11).fontColor(DIM).maxLines(1)
+          }
         }
         .width('100%')
       }

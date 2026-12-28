@@ -1621,22 +1621,22 @@ napi_value js_decode_peaks(napi_env env, napi_callback_info info) {
 	const int fd = argc == 3 ? get_int32(env, argv[0], -1) : -1;
 	const int duration = argc == 3 ? get_int32(env, argv[1]) : 0;
 	const int columns = argc == 3 ? get_int32(env, argv[2]) : 0;
-	if (fd < 0 ||
-	    duration < 1 || duration > 900000 || columns < 1 || columns > 180000) {
+	// Reject wrapped or fractional JS numbers before allocating the result.
+	if (fd < 0 || !ValidWaveRequest(duration, columns) || fd != get_double(env, argv[0], -1) ||
+	    duration != get_double(env, argv[1]) || columns != get_double(env, argv[2])) {
 		napi_throw_range_error(env, nullptr, "Invalid waveform request");
 		return nullptr;
 	}
 	try {
 		const size_t size = static_cast<size_t>(columns) * 2;
-		std::vector<float> peaks(size);
-		if (!DecodeAVCodecPeaks(fd, duration, columns, peaks.data())) {
-			napi_throw_error(env, nullptr, "Could not decode waveform");
-			return nullptr;
-		}
+		// Fill the task-local result directly. No second envelope or full-track PCM.
 		void *data = nullptr;
 		napi_value buffer = nullptr, result = nullptr;
 		if (napi_create_arraybuffer(env, size * sizeof(float), &data, &buffer) != napi_ok || !data) return nullptr;
-		std::memcpy(data, peaks.data(), size * sizeof(float));
+		if (!DecodeAVCodecPeaks(fd, duration, columns, static_cast<float *>(data))) {
+			napi_throw_error(env, nullptr, "Could not decode waveform");
+			return nullptr;
+		}
 		if (napi_create_typedarray(env, napi_float32_array, size, buffer, 0, &result) == napi_ok) return result;
 	} catch (...) {
 		napi_throw_error(env, nullptr, "Waveform conversion failed");

@@ -2,15 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "Aegisub subtitle editor core"
+      "value": "Offline subtitle editing and timing"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "Aegisub"
+      "value": "幕刻"
     },
     {
       "name": "EntryAbility_label",
-      "value": "Aegisub"
+      "value": "幕刻"
     },
     {
       "name": "perm_read_media_reason",

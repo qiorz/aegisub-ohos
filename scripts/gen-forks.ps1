@@ -19,7 +19,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Source = "C:\Users\Lenovo\Downloads\Aegisub-3.5.0\Aegisub-3.5.0",
+    [Parameter(Mandatory = $true)][string]$Source,
     [string]$OutDir = ''
 )
 
@@ -883,4 +883,3 @@ foreach ($fork in $headerForks) {
 //  $($fork.Note)
 "@ $guarded
 }
-

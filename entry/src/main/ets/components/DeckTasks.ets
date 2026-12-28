@@ -3,6 +3,13 @@ import { taskpool } from '@kit.ArkTS';
 import nativeAegisub from 'libaegisub_ohos.so';
 import { AegisubNative } from '../core/NativeTypes';
 
+// Keep in sync with provider_avcodec.h. Preserve the old worst-case 5 ms resolution.
+const MAX_WAVE_MS = 31 * 60 * 1000;
+export function waveColumns(duration: number): number {
+  if (!Number.isInteger(duration) || duration < 1 || duration > MAX_WAVE_MS) { return 0; }
+  return Math.min(MAX_WAVE_MS / 5, Math.max(1000, Math.ceil(duration / 4)));
+}
+
 // Never pass native handles between runtimes. Only return a compact envelope.
 @Concurrent
 export function decodePeaks(path: string, duration: number, columns: number): Float32Array {

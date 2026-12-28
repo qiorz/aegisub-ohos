@@ -60,7 +60,7 @@ if(OHOS_ARCH)
             "FriBidi is not built for ${OHOS_ARCH}.\n"
             "Its lookup tables must be generated first, because upstream builds them with host\n"
             "programs and this machine has no host C compiler:\n"
-            "  1. python scripts/gen-fribidi-bidi-table.py <src> <src>/lib <src>/gen.tab/unidata\n"
+            "  1. python scripts/gen-fribidi-bidi-table.py <src> <src>/lib/bidi-type.tab.i <src>/gen.tab/unidata\n"
             "  2. python scripts/gen-fribidi-aux-tables.py <src> <src>/lib\n"
             "  3. powershell -File scripts/build-fribidi.ps1 -Arch ${OHOS_ARCH}")
     endif()

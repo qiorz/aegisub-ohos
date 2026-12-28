@@ -1,23 +1,23 @@
-# Aegisub for HarmonyOS
+# 幕刻 · Muke
 
-在鸿蒙平板上，一边看视频、听对白，一边校对 ASS 字幕。选中一行，视频和波形就会定位到这一句；改好文字或时间轴，按 `Enter` 继续下一句。
+**每一句，都恰逢其时。**
 
-这是基于 [Aegisub 3.5.0](https://github.com/TypesettingTools/Aegisub) 的**非官方鸿蒙原生移植**。项目复用 C++ 字幕内核，用 ArkTS 和 ArkUI 重写工作台，优先适配横屏、键盘和鼠标。当前版本适合日常校对与打轴，尚未覆盖桌面版的全部功能。
+为鸿蒙平板和电脑设计的离线字幕编辑器。选中一行，视频跳到对白附近。在波形上微调时间，按 `Enter` 继续下一句。幕刻永久免费开源，不需要账户，不申请网络权限。
 
-[快速上手](#快速上手) · [快捷键](#快捷键) · [真机验证](#真机验证) · [开发与构建](#开发与构建)
+[快速上手](#快速上手) · [快捷键](#快捷键) · [验证与限制](#验证与限制) · [源码构建](#源码构建) · [隐私政策](entry/src/main/resources/rawfile/privacy.txt)
 
-![鸿蒙平板上的 Aegisub 工作台：左侧为字幕预览，右侧为音频波形，下方为当前行编辑器和字幕表格](docs/assets/workbench.png)
+![幕刻 1.0 的内置校对示例、预览、波形与字幕表格](docs/assets/muke-1.0.png)
 
-*内置示例的早期工作台截图。视频画面来自 [Big Buck Bunny](https://peach.blender.org/)，© 2008 Blender Foundation，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。*
+内置视频及截图画面：《Big Buck Bunny》节选，(c) copyright 2008, Blender Foundation / www.bigbuckbunny.org · [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) · [片段来源](https://www.w3schools.com/html/mov_bbb.mp4)。字幕另配。
 
 ## 快速上手
 
-如果拿到的是 **未签名 HAP**，请先使用适用于目标设备的 HarmonyOS 调试证书和 Profile 签名，再安装到真机或模拟器。未签名包不能直接安装。
+面向 HarmonyOS 6.0（API 20）及以上的平板和鸿蒙电脑。请用自己的调试签名在真机运行，模拟器可安装匹配架构的调试 HAP。
 
 第一次使用可以点 **示例**，不需要准备自己的视频。要校对已有字幕，按下面的顺序操作：
 
 1. **打开字幕和视频。** 点 **打开 ASS** 选择 `.ass` 或 `.ssa`，再点 **打开视频** 选择对应影片。也可以新建空稿。
-2. **听一句，改一句。** 在表格中选行，点 **试听本行**。可以改文字、起止时间、角色和样式，或切换对白与注释。用 `\N` 强制换行，时间可填 `0:00:01.20` 或 `1.2`。
+2. **听一句，改一句。** 在表格中选行，点 **试听**。可以改文字、起止时间、角色和样式，或切换对白与注释。用 `\N` 强制换行，时间可填 `0:00:01.20` 或 `1.2`。
 3. **在波形上对齐时间。** 点击时间尺定位，鼠标左键标起点、右键标终点。按 `Enter` 提交整句并前进；在末行按 `Enter` 会续一条空行，最后一句可直接保存。
 4. **调整字体。** 打开 **样式 / 字体**，选择设备字体，预览后应用。更改会影响所有引用该样式的行。比如中英文分别使用 `Default` 和 `Secondary` 时，只改 `Default` 就能保留英文样式。
 5. **保存编辑版。** 首次保存请选一个新文件名，之后 `Ctrl+S` 写回该副本。重新打开磁盘文件后，它又会作为受保护的原稿导入。
@@ -44,63 +44,29 @@
 - **原稿保护**：优先使用 UTF-8，另支持带 BOM 的 UTF-16/32。标准样式、`Comment` 事件和手写覆盖标签可随 ASS 保存；分号注释、桌面工程属性和非标准段不保证原样保留。
 - **缺失字体**：设备没有原稿指定的字体时，界面会提示预览所用的替代字体。仅预览不会改写原字体名，不同设备上的字宽和换行可能不同。
 - **草稿恢复**：文件名旁的圆点表示有未保存修改。应用每 30 秒及页面隐藏时检查是否需要备份，包含未提交的编辑。恢复时打开独立副本，不自动覆盖原稿。
-- **媒体与空间**：播放器和波形任务只读访问授权视频，不把整段视频复制到沙箱。关闭窗口和下次冷启动时清理应用生成的临时文件，保留草稿与偏好。媒体授权过期后需要重新选择视频。
+- **媒体与空间**：应用只读打开你选择的视频，不复制整片。设置和一份恢复稿保留在本机。「关于 → 隐私政策」可清除最近 10 组字幕与视频关联。授权过期时请重选视频。
 
-## 真机验证
+## 验证与限制
 
-在 HarmonyOS 7.0（API 26）的 QXS-W00 平板上，使用两组真实中英字幕测试了视频定位、波形、换字体、保存和重开。
+- 鸿蒙电脑模拟器（MateBook Pro，API 26）已验证 30:00 H.264/AAC MP4 的完整波形及首尾试听、900 行 ASS 保存重开，以及 1080p 双语校对。模拟器结果不代表实体电脑性能。
+- 波形上限为 31 分钟，超过时仅显示时间轴。系统解码能力因设备而异。此模拟器不能播放所测 4K VP9/Opus MKV，仍可编辑、渲染和保存配套字幕。遇到不支持的片源，可改用 H.264/AAC MP4。
+- 首版不包含手机版、在线翻译、字幕下载、视频压制或 Lua 自动化。SRT 导出不保留样式；复杂标签、嵌入字体和多音轨请自行复核。
+- 迁移：幕刻使用独立包名 `io.github.qiorz.muke`。旧测试版的私有草稿不会自动导入，请先在旧版另存 ASS 再打开。
 
-| 视频源 | 字幕事件 | 渲染抽检 | 记录 |
-| --- | ---: | ---: | --- |
-| 1080p MP4 · H.264 / AAC | 210 | 105 个双语时段 | [双语校对与保存](docs/REAL-PROJECT-CHECK.md) |
-| 4K MKV · VP9 / Opus | 129 | 64 个双语时段 + 1 个五行中文时段 | [4K 播放与缓存回收](docs/4K-CACHE-CHECK.md) |
+## 源码构建
 
-原稿和保存后重开的副本都在每个时段的中点抽检，未发现空帧、触边或疑似双语重叠。4K 样片约 1.11 GB，打开前后应用缓存目录均为 15 KiB。这里的 **4K 指输入视频分辨率**，预览按窗口缩放；抽检不代表逐帧验证或持续播放性能测试。
+本项目是 [Aegisub 3.5.0](https://github.com/TypesettingTools/Aegisub/tree/v3.5.0) 的独立移植，不代表上游团队。ArkUI 工作台通过 N-API 调用 C++ 内核，系统 AVPlayer / AVCodec 处理媒体，libass 叠加预览。
 
-### 当前限制
+请使用包含上游源码及四份依赖归档的完整对应源码包，而非仅有 Git 跟踪文件的快照。在 Windows 英文路径解包后，按 [原生依赖及重链接说明](docs/OPEN-SOURCE.md) 准备依赖，用 DevEco Studio 26 正式版、SDK API 26 打开根目录，同步依赖。默认开发构建支持 arm64-v8a 和 x86_64；市场版只包含 arm64-v8a。签名请使用自己的配置，不要提交私钥或本机签名信息。
 
-- 可选择 MP4、MKV、MOV 和 M4V，实际解码取决于设备和系统媒体服务。波形目前限 **15 分钟以内**的可解码媒体，更长的视频仍可使用时间轴。
-- 多音轨切换、精确逐帧打轴、复杂特效和嵌入字体的完整兼容性尚未验证。当前工作台不提供 Lua 自动化或视频压制。
-
-## 开发与构建
-
-界面通过 N-API 调用 Aegisub 内核。视频由系统 AVPlayer 播放，音频经 AVCodec 解码后按时间区间提取波形峰值，字幕由 libass 渲染并叠加到预览上。
-
-| 目录 | 内容 |
-| --- | --- |
-| [entry/src/main/ets](entry/src/main/ets) | ArkUI 工作台、编辑会话、文件读写与恢复 |
-| [native/api](native/api) | C 接口、N-API 绑定、媒体解码与字幕渲染 |
-| [native/port](native/port) | 上游代码的平台适配、编码处理和 ASS 序列化 |
-| [scripts](scripts) | 同步上游、依赖构建及回归测试 |
-
-### 从源码准备工程
-
-> 仓库不包含完整的上游源码和第三方构建产物。部分第三方库的本地 CMake 工程也在 Git 忽略目录中，干净克隆后需要另行准备，以下不是一键构建脚本。
-
-1. 准备 Windows、PowerShell、Python 3、DevEco Studio 及 HarmonyOS SDK / Native 工具链。建议使用纯英文工程路径。
-2. 准备 Aegisub 3.5.0 源码树，使用下面的命令同步。将示例路径替换为包含 `meson.build` 的上游根目录。
-
-   ```powershell
-   pwsh -File scripts/sync-upstream.ps1 -Source "D:\src\Aegisub-3.5.0"
-   ```
-
-3. 准备 Boost 头文件，并按 [原生构建配置](native/CMakeLists.txt) 为 `arm64-v8a` 和 `x86_64` 分别构建 FreeType、HarfBuzz、FriBidi，再构建 libass。依赖脚本位于 `scripts/build-*.ps1`。
-4. 在 DevEco Studio 打开仓库根目录，完成依赖同步，配置自己的签名，构建并运行 `entry` 模块。不要提交个人证书、私钥、密码或签名配置。
-
-### 运行测试
-
-在仓库根目录使用 Node.js 24 运行主机测试：
+Node.js 24 主机测试：
 
 ```sh
-node --test scripts/test-history.mjs scripts/test-subtitle-text.mjs scripts/test-media-cache.mjs
+node --test scripts/test-history.mjs scripts/test-subtitle-text.mjs scripts/test-media-cache.mjs scripts/test-waveform.mjs
 ```
 
-主机测试覆盖编辑历史、时间转换、字幕导出、保存策略及缓存清理，不替代原生解码和渲染测试。调试包可在打开字幕后点击 **检查字幕**，检查当前稿件的时段渲染与编辑往返。
+## 许可与反馈
 
-更多背景：[移植设计](docs/PORTING.md) · [架构说明](docs/ARCHITECTURE.md)。早期文档记录的是当时的实现，当前能力以本页和真机记录为准。
+幕刻自有代码按 [BSD-3-Clause](LICENSE) 授权；上游、静态依赖与示例素材各自遵循原许可，详见 [NOTICE](NOTICE) 和[许可全文](entry/src/main/resources/rawfile/licenses.txt)。修改和分发前请阅读 [FriBidi 重链接说明](docs/OPEN-SOURCE.md)。
 
-## 反馈与许可
-
-欢迎提交 Issue。请附上设备型号、系统版本、复现步骤和预期结果。遇到渲染问题时，请尽量提供脱敏后的最小 ASS 片段、字体名及问题时间点；播放问题请注明封装格式、编码和分辨率。
-
-本项目与 Aegisub 官方团队无隶属关系。Aegisub 上游及本仓库适配层采用 BSD-3-Clause 许可。libass、FreeType、HarfBuzz、FriBidi、Boost 等依赖分别遵循各自的许可。分发二进制包时，请保留相应的版权声明与许可文本。
+[反馈问题](https://github.com/qiorz/aegisub-ohos/issues)时，请附设备、系统版本、复现步骤、最小脱敏字幕和时间点。不要公开原片或个人资料。隐私相关问题请联系 2038148424@qq.com。

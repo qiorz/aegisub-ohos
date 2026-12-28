@@ -14,6 +14,7 @@
 # =============================================================================
 
 cmake_minimum_required(VERSION 3.20)
+project(MukeEntry LANGUAGES C CXX)
 
 # hvigor passes the source path of this file; derive the project root from it so
 # that the build works regardless of where the project is checked out.

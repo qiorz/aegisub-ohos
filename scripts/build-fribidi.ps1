@@ -8,7 +8,7 @@
 # Python instead, and this script checks for them rather than failing on a missing include several
 # hundred lines into a compile.
 #
-#     python scripts/gen-fribidi-bidi-table.py <src> <src>/lib <src>/gen.tab/unidata
+#     python scripts/gen-fribidi-bidi-table.py <src> <src>/lib/bidi-type.tab.i <src>/gen.tab/unidata
 #     python scripts/gen-fribidi-aux-tables.py   <src> <src>/lib
 #
 # ## Why the source tree is not used as the CMake project
@@ -72,8 +72,8 @@ FriBidi's generated tables are missing: $($missing -join ', ')
 They cannot be built here: upstream generates them with host programs, and this machine has no
 host C compiler (the OHOS clang only targets OHOS).  Generate them with Python instead:
 
-  `$py = "C:\Users\Lenovo\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
-  & `$py scripts\gen-fribidi-bidi-table.py "$sourceDir" "$sourceDir\lib" "$sourceDir\gen.tab\unidata"
+  `$py = "python"
+  & `$py scripts\gen-fribidi-bidi-table.py "$sourceDir" "$sourceDir\lib\bidi-type.tab.i" "$sourceDir\gen.tab\unidata"
   & `$py scripts\gen-fribidi-aux-tables.py   "$sourceDir" "$sourceDir\lib"
 
 "@

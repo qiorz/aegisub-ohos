@@ -55,6 +55,12 @@ export class MediaFiles {
     await db.flush();
   }
 
+  async forgetLinks(): Promise<void> {
+    const db = preferences.getPreferencesSync(this.context, { name: 'media_links' });
+    db.deleteSync('recent');
+    await db.flush();
+  }
+
   async example(): Promise<string> {
     const path = `${this.context.cacheDir}/playback_${Date.now()}_${++this.sequence}.mp4`;
     const data = await this.context.resourceManager.getRawFileContent('sample-video.mp4');

@@ -2,15 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "Aegisub 字幕编辑器内核"
+      "value": "离线字幕编辑与时间轴校对"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "鸿蒙版 Aegisub"
+      "value": "幕刻 · 本地字幕编辑器"
     },
     {
       "name": "EntryAbility_label",
-      "value": "Aegisub"
+      "value": "幕刻"
     },
     {
       "name": "perm_read_media_reason",

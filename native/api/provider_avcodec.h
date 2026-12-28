@@ -50,5 +50,13 @@
 std::unique_ptr<agi::AudioProvider> CreateAVCodecAudioProvider(agi::fs::path const &path,
                                                               int64_t *out_tracks);
 
+// One minute of container padding beyond 30:00; at most 2,976,000 bytes per envelope.
+constexpr int kWaveMaxDurationMs = 31 * 60 * 1000;
+constexpr int kWaveMaxColumns = kWaveMaxDurationMs / 5;
+constexpr bool ValidWaveRequest(int duration_ms, int columns) {
+	return duration_ms >= 1 && duration_ms <= kWaveMaxDurationMs &&
+	       columns >= 1 && columns <= kWaveMaxColumns;
+}
+
 /// Sync-only waveform from a borrowed read-only descriptor. Caller supplies 2 * columns floats.
 bool DecodeAVCodecPeaks(int fd, int duration_ms, int columns, float *values);

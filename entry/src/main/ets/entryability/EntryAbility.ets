@@ -16,7 +16,7 @@ import { MediaFiles } from '../core/MediaFiles';
 import { PortSettings } from '../core/PortSettings';
 
 const DOMAIN = 0xA361;
-const TAG = 'Aegisub';
+const TAG = 'Muke';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -24,7 +24,7 @@ export default class EntryAbility extends UIAbility {
     // first page is built: if libaegisub_ohos.so failed to load, this throws
     // with a clear stack instead of failing later inside a click handler.
     const core = AegisubCore.instance();
-    hilog.info(DOMAIN, TAG, 'Aegisub core %{public}s ready', core.version);
+    if (this.context.applicationInfo.debug) { hilog.info(DOMAIN, TAG, 'Core %{public}s ready', core.version); }
 
     // onDestroy is not guaranteed after a force-stop or a system kill.
     MediaFiles.sweep(this.context);

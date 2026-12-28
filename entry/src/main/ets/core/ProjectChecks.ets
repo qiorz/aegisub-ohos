@@ -3,6 +3,13 @@ import { AegisubCore, Index_lineEquals } from './AegisubCore';
 import { NativeLine, NativeStyle } from './NativeTypes';
 import { plainDialogue } from './SubtitleText';
 
+// Prefer a visibly different CJK family, not another alias of the fallback.
+export function comparisonFont(families: string[], styles: NativeStyle[]): string {
+  const other = families.filter((f: string, i: number) => i > 0 &&
+    !styles.some((s: NativeStyle) => s.font.toLowerCase() === f.toLowerCase()));
+  return other.find((f: string) => /Kai|Fang|Serif CJK|Song|楷|宋/i.test(f)) ?? other[0] ?? '';
+}
+
 const WIDTH = 640;
 const HEIGHT = 360;
 

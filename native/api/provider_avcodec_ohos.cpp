@@ -394,8 +394,8 @@ bool install_callbacks(OH_AVCodec *codec, AsyncDecode *state, std::string *error
 }
 
 /// A TaskPool request owns only the envelope. Each codec buffer is consumed
-/// before its index is returned. Column windows match agi_audio_waveform:
-/// floor(x * stride) through floor(x * stride) + floor(stride), inclusive.
+/// before its index is returned. Include every frame intersecting a column,
+/// sharing only fractional boundaries. The final column ends at ceil(total).
 struct StreamingPeaks {
 	int duration_ms;
 	int columns;
@@ -421,15 +421,15 @@ struct StreamingPeaks {
 		if (pcm.channels < 1 || pcm.channels > 32 || pcm.sample_rate < 1 || pcm.sample_rate > 768000 ||
 		    pcm.bytes_per_sample < 1 || pcm.bytes_per_sample > 4) return false;
 		const int frame_bytes = pcm.bytes_per_sample * pcm.channels;
-		if (size % frame_bytes) return false;
+		if (size < 0 || size % frame_bytes || (pcm.is_float && pcm.bytes_per_sample != 4)) return false;
 		const int64_t end = frames + size / frame_bytes;
 		const int64_t numerator = int64_t(duration_ms) * pcm.sample_rate;
 		const int64_t denominator = int64_t(columns) * 1000;
-		const int64_t width = numerator / denominator + 1;
+		// Even at 768 kHz, 31 minutes * 372000 columns fits in int64_t.
 		while (column < columns) {
 			const int64_t first = column * numerator / denominator;
 			if (first >= end) break;
-			const int64_t last = first + width;
+			const int64_t last = ((column + 1) * numerator + denominator - 1) / denominator;
 			float &low = values[column * 2];
 			float &high = values[column * 2 + 1];
 			for (int64_t i = std::max(first, frames); i < std::min(last, end); ++i) {
@@ -520,7 +520,8 @@ bool decode_sync(OH_AVCodec *codec, OH_AVDemuxer *demuxer, uint32_t track, Decod
 	bool output_done = false;
 	int stalled_polls = 0;
 	using Clock = std::chrono::steady_clock;
-	const auto deadline = Clock::now() + std::chrono::seconds(120);
+	// Leave headroom under TaskPool’s 180 s synchronous task limit for setup and teardown.
+	const auto deadline = Clock::now() + std::chrono::seconds(150);
 	auto progress = Clock::now();
 
 	while (!output_done) {
@@ -939,7 +940,7 @@ std::shared_ptr<DecodedAudio> decode_file(const char *filename, int64_t *out_tra
 } // namespace
 
 bool DecodeAVCodecPeaks(int fd, int duration_ms, int columns, float *values) {
-	if (fd < 0 || !values || duration_ms < 1 || duration_ms > 900000 || columns < 1 || columns > 180000)
+	if (fd < 0 || !values || !ValidWaveRequest(duration_ms, columns))
 		return false;
 	std::fill_n(values, columns * 2, 0.0f);
 	StreamingPeaks peaks{duration_ms, columns, values};

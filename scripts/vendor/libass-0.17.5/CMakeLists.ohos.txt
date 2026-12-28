@@ -1,0 +1,156 @@
+# libass for OHOS, built with our own config header.
+#
+# ## Why this is hand-written rather than the upstream build
+#
+# libass ships autotools and Meson, and OHOS has neither on the host: the SDK's clang cannot even
+# find `stdio.h` for a host target, so a `configure` run or a native Meson are both out.  What the
+# library actually needs is a list of C files and a config header, and both are small enough to
+# state here -- the same approach as FriBidi next door, and for the same reason.
+#
+# ## What is switched off, and why each one
+#
+# * **fontconfig** -- this is the one that matters.  `ass_fontconfig.c` is the font *discovery*
+#   back end, and on OHOS there is no fontconfig to discover with.  Turning it off is not a
+#   workaround: libass's own custom-provider API is the supported way to supply fonts, and the port
+#   uses it to hand over font **data** read from files it locates itself.  With `CONFIG_FONTCONFIG`
+#   undefined, `ass_fontselect.c` compiles its generic provider path instead.
+# * **libunibreak** -- optional line breaking.  libass falls back to its own logic.  Adding it would
+#   be a sixth third-party library for a refinement; noted rather than silently skipped.
+# * **libpng** -- only for reading PNG images embedded in scripts.
+# * **DirectWrite / CoreText** -- Windows and macOS back ends.
+# * **Assembly** -- the aarch64 and x86 SIMD files are a significant speed-up for the rasteriser and
+#   blur, and they are a **later optimisation, not a correctness requirement**.  They also encode
+#   platform calling conventions, so switching them on is a separate piece of work with its own
+#   verification.  Off first, so that a rendering failure cannot be an assembly failure.
+# * **iconv** -- not needed: libass uses it for legacy encodings in the container, and this port
+#   feeds it UTF-8.
+#
+# ## What is switched on
+#
+# `CONFIG_LARGE_TILES` is left **undefined**, which selects libass's 32x32 tiles rather than 64x64.
+# The option exists for platforms where the larger tile is too much memory or too slow to clear; a
+# mobile GPU and a subtitle overlay are exactly that case.
+
+cmake_minimum_required(VERSION 3.16)
+project(libass_ohos LANGUAGES C)
+
+set(LIBASS_VERSION "0.17.5")
+
+# ---------------------------------------------------------------------------
+# The generated configuration header
+# ---------------------------------------------------------------------------
+# Written into `libass/` rather than a build directory.  `ass_compat.h` and several other headers
+# include it as `"config.h"` from inside that directory, so any consumer that adds `libass/` to its
+# include path -- which the main build does, the way it adds the other three -- finds it without
+# being told about a second, per-architecture location.
+set(GENERATED_DIR "${LIBASS_SOURCE_DIR}/libass")
+file(WRITE "${GENERATED_DIR}/config.h"
+"/* Generated for the OHOS port.  See CMakeLists.ohos.txt for why this is written out, and for
+ * what each of the switches means. */
+#ifndef LIBASS_CONFIG_H
+#define LIBASS_CONFIG_H
+
+#define PACKAGE \"libass\"
+#define PACKAGE_NAME \"libass\"
+#define PACKAGE_VERSION \"0.17.5\"
+#define PACKAGE_STRING \"libass 0.17.5\"
+#define PACKAGE_TARNAME \"libass\"
+#define PACKAGE_BUGREPORT \"https://github.com/libass/libass/issues\"
+#define PACKAGE_URL \"https://github.com/libass/libass\"
+#define VERSION \"0.17.5\"
+
+/* musl, and the same for both OHOS architectures. */
+#define STDC_HEADERS 1
+#define HAVE_DLFCN_H 1
+#define HAVE_INTTYPES_H 1
+#define HAVE_STDINT_H 1
+#define HAVE_STDIO_H 1
+#define HAVE_STDLIB_H 1
+#define HAVE_STRING_H 1
+#define HAVE_STRINGS_H 1
+#define HAVE_SYS_STAT_H 1
+#define HAVE_SYS_TYPES_H 1
+#define HAVE_UNISTD_H 1
+#define HAVE_STRDUP 1
+#define HAVE_STRNDUP 1
+#define HAVE_ICONV_H 1
+
+/* The custom font provider is the port's own, so the platform discovery back ends are all off.
+ * CONFIG_FONTCONFIG in particular must stay undefined: it is what selects ass_fontconfig.c. */
+/* #undef CONFIG_FONTCONFIG */
+/* #undef CONFIG_DIRECTWRITE */
+/* #undef CONFIG_CORETEXT */
+/* #undef CONFIG_UNIBREAK */
+/* #undef CONFIG_LIBPNG */
+/* #undef CONFIG_ICONV */
+
+/* No assembly: see the note above. */
+/* #undef CONFIG_ASM */
+
+/* 32x32 tiles rather than 64x64, which is the mobile-friendly choice. */
+/* #undef CONFIG_LARGE_TILES */
+
+#define CONFIG_SOURCEVERSION \"OHOS port\"
+
+#endif /* LIBASS_CONFIG_H */
+")
+
+# ---------------------------------------------------------------------------
+# The library
+# ---------------------------------------------------------------------------
+# The source list is taken from `libass/meson.build` and matches it exactly.  The three back-end
+# files (fontconfig, directwrite, coretext) are absent on purpose -- each is guarded by the config
+# macro above, and leaving them in the build would compile code whose macro is undefined.
+set(LIBASS_SOURCES
+    c/c_be_blur.c
+    c/c_blend_bitmaps.c
+    c/c_blur.c
+    c/c_rasterizer.c
+    ass.c
+    ass_arabic_charmap.c
+    ass_bitmap.c
+    ass_bitmap_engine.c
+    ass_blur.c
+    ass_cache.c
+    ass_drawing.c
+    ass_filesystem.c
+    ass_font.c
+    ass_fontselect.c
+    ass_library.c
+    ass_outline.c
+    ass_parse.c
+    ass_rasterizer.c
+    ass_render.c
+    ass_render_api.c
+    ass_shaper.c
+    ass_string.c
+    ass_strtod.c
+    ass_utils.c
+)
+
+list(TRANSFORM LIBASS_SOURCES PREPEND "${LIBASS_SOURCE_DIR}/libass/")
+
+add_library(ass STATIC ${LIBASS_SOURCES})
+
+target_include_directories(ass
+    PUBLIC "${LIBASS_SOURCE_DIR}/libass"
+    PRIVATE "${GENERATED_DIR}"
+)
+
+set_target_properties(ass PROPERTIES
+    C_STANDARD 99
+    POSITION_INDEPENDENT_CODE ON
+)
+
+# The three real dependencies.  Passed in rather than discovered, because there is no pkg-config
+# here and because the caller already knows where its own builds of them are.
+foreach(dep_include IN LISTS LIBASS_DEP_INCLUDE_DIRS)
+    target_include_directories(ass PRIVATE "${dep_include}")
+endforeach()
+
+target_link_libraries(ass PUBLIC ${LIBASS_DEP_LIBRARIES})
+
+# libass's headers use `#include "config.h"`, which only resolves from inside libass/, and
+# `ass_compat.h` is what pulls it in.  Adding the directory first makes that reliable regardless of
+# include ordering.
+target_include_directories(ass BEFORE PRIVATE "${GENERATED_DIR}")

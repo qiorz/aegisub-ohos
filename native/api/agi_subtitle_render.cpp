@@ -121,6 +121,21 @@ void scan_fonts(SubtitleRender &state) {
 		const std::string path = dir + "/" + file;
 		FT_Face face = nullptr;
 		if (FT_New_Face(ft, path.c_str(), 0, &face)) continue;
+		// Noto CJK collections usually put Japanese first; prefer the Simplified Chinese face.
+		if (file.ends_with(".ttc") && face->num_faces > 1) {
+			const FT_Long count = std::min<FT_Long>(face->num_faces, 32);
+			for (FT_Long i = 1; i < count; ++i) {
+				FT_Face candidate = nullptr;
+				if (FT_New_Face(ft, path.c_str(), i, &candidate)) continue;
+				if (candidate->family_name && std::string(candidate->family_name).ends_with(" CJK SC") &&
+				    FT_Get_Char_Index(candidate, 0x4E2D)) {
+					FT_Done_Face(face);
+					face = candidate;
+					break;
+				}
+				FT_Done_Face(candidate);
+			}
+		}
 		if (face->family_name && FT_IS_SCALABLE(face) && FT_Get_Char_Index(face, 'A') &&
 			!(face->style_flags & (FT_STYLE_FLAG_BOLD | FT_STYLE_FLAG_ITALIC))) {
 			std::string family(face->family_name);

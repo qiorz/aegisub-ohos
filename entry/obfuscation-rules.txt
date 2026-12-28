@@ -1,41 +1,4 @@
-# Aegisub on OHOS -- entry module obfuscation rules.
-#
-# The native module is reached through the NAPI bridge, whose names are resolved
-# at runtime by the OHOS module loader.  Its import specifier and every exported
-# method name must therefore survive obfuscation.
--keep-file-name
--keep-global-name
+# Muke 1.0 is distributed with source. Keep obfuscation off.
 
-# Keep the NAPI module specifier and the AegisubCore wrapper.
--keep
-class AegisubCore
--keep
-class NativeDocument
-
-# Keep anything reached only from JSON5/ArkTS resource lookups.
--keep-property-name
-  version
-  create
-  clone
-  load
-  loadFile
-  saveFile
-  serialize
-  summary
-  lines
-  styles
-  info
-  setLineText
-  setLineTimes
-  setLineStyle
-  setLineComment
-  insertLine
-  removeLine
-  removeLinesWithText
-  shiftTimes
-  scaleTimes
-  sortLines
-  stripTags
-  stripComments
-  mergeIdentical
-  recombineOverlaps
+# Before enabling it audit ArkTS bindings, JSON recovery records,
+# and the complete native N-API export table, then re-test both ABIs.

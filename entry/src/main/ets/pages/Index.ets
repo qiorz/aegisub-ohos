@@ -1,6 +1,6 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { availableFonts } from '../components/DeckTasks';
-import { checkProject } from '../core/ProjectChecks';
+import { checkProject, comparisonFont } from '../core/ProjectChecks';
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
 import { KeyCode } from '@kit.InputKit';
@@ -12,6 +12,7 @@ import { MediaFiles } from '../core/MediaFiles';
 import { milliseconds, previewLine, stamp } from '../core/SubtitleText';
 import { SubtitleGrid, SubtitleRows } from '../components/SubtitleGrid';
 import { StyleEditor } from '../components/StyleEditor';
+import { AboutMuke } from '../components/AboutMuke';
 import { MediaDeck } from '../components/MediaDeck';
 
 const ACCENT: string = '#44D5BD';
@@ -54,6 +55,7 @@ struct Index {
   @State families: string[] = [];
   @State definitions: NativeStyle[] = [];
   @State debugChecks: boolean = false;
+  @State aboutVisible: boolean = false;
   @State editingStyle: boolean = false;
   @State preview: string = '';
   @State video: string = '';
@@ -78,6 +80,7 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.aboutVisible) { this.aboutVisible = false; return true; }
     if (this.busy) { return true; }
     if (this.editingStyle) { this.editingStyle = false; return true; }
     if (this.finding) { this.finding = false; return true; }
@@ -413,9 +416,7 @@ struct Index {
     if (this.busy || !this.commit(false)) { return; }
     this.busy = '正在按字幕时段检查预览和往返一致性…';
     try {
-      const other = this.families.find((name: string, index: number) => index > 0 &&
-        !this.definitions.some((s: NativeStyle) => s.font === name));
-      const report = await checkProject(this.script, other ?? '');
+      const report = await checkProject(this.script, comparisonFont(this.families, this.definitions));
       hilog.info(0xA361, 'Aegisub', 'PROJECT CHECK %{public}s', report);
       const n = /intervals=(\d+)/.exec(report);
       const detail = report.includes('edge=0 ') ? '' : ' · 发现触边，请核对';
@@ -482,9 +483,10 @@ struct Index {
   @Builder
   toolStrip() {
     Row({ space: 9 }) {
-      Text('A').fontWeight(FontWeight.Bold).fontSize(21).fontColor(ACCENT).width(23).textAlign(TextAlign.Center)
+      Image($r('app.media.app_icon')).width(30).height(30).borderRadius(7)
+        .accessibilityText('关于幕刻').onClick(() => { this.aboutVisible = true; })
       if (!this.compact) {
-        Text('Aegisub').fontSize(16).fontColor(TEXT).fontWeight(FontWeight.Bold).margin({ right: 7 })
+        Text('幕刻').fontSize(17).fontColor(TEXT).fontWeight(FontWeight.Bold).margin({ right: 5 })
       }
       Scroll() {
         Row({ space: 6 }) {
@@ -505,6 +507,7 @@ struct Index {
         }
       }
       .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).layoutWeight(1).align(Alignment.Start)
+      this.action('关于', () => { this.aboutVisible = true; })
     }
     .width('100%').height(50).padding({ left: 12, right: 12 }).backgroundColor(PANEL)
   }
@@ -635,8 +638,13 @@ struct Index {
         }
         .height(27).padding({ left: 14, right: 14 }).backgroundColor('#172334').width('100%')
       }
-      .width('100%').height('100%').enabled(!this.editingStyle && !this.busy)
+      .width('100%').height('100%').enabled(!this.aboutVisible && !this.editingStyle && !this.busy)
       .onKeyEvent((event: KeyEvent) => this.keys(event))
+      if (this.aboutVisible) {
+        Column().width('100%').height('100%').backgroundColor('#A5050D15').onClick(() => { this.aboutVisible = false; })
+        AboutMuke({ onClose: () => { this.aboutVisible = false; },
+          onForget: async () => { await this.media!.forgetLinks(); } })
+      }
       if (this.editingStyle) {
         Column().width('100%').height('100%').backgroundColor('#99050D15')
         StyleEditor({ families: this.families, styleIndex: this.styleIndex, onClose: () => { this.editingStyle = false; },
