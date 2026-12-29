@@ -4,7 +4,7 @@
 
 为鸿蒙平板和电脑设计的离线字幕编辑器。选中一行，视频跳到对白附近。在波形上微调时间，按 `Enter` 继续下一句。幕刻永久免费开源，不需要账户，不申请网络权限。
 
-[快速上手](#快速上手) · [快捷键](#快捷键) · [验证与限制](#验证与限制) · [源码构建](#源码构建) · [隐私政策](entry/src/main/resources/rawfile/privacy.txt)
+[快速上手](#快速上手) · [快捷键](#快捷键) · [验证与限制](#验证与限制) · [源码构建](#源码构建) · [隐私政策](https://raw.githubusercontent.com/qiorz/aegisub-ohos/main/entry/src/main/resources/rawfile/privacy.txt)
 
 ![幕刻 1.0 的内置校对示例、预览、波形与字幕表格](docs/assets/muke-1.0.png)
 
@@ -70,7 +70,9 @@
 
 本项目是 [Aegisub 3.5.0](https://github.com/TypesettingTools/Aegisub/tree/v3.5.0) 的独立移植，不代表上游团队。ArkUI 工作台通过 N-API 调用 C++ 内核，系统 AVPlayer / AVCodec 处理媒体，libass 叠加预览。
 
-请使用包含上游源码及四份依赖归档的完整对应源码包，而非仅有 Git 跟踪文件的快照。在 Windows 英文路径解包后，按 [原生依赖及重链接说明](docs/OPEN-SOURCE.md) 准备依赖，用 DevEco Studio 26 正式版、SDK API 26 打开根目录，同步依赖。默认开发构建支持 arm64-v8a 和 x86_64；市场版只包含 arm64-v8a。签名请使用自己的配置，不要提交私钥或本机签名信息。
+[下载幕刻 1.1.0 完整对应源码（ZIP）](https://codeload.github.com/qiorz/aegisub-ohos/zip/2eea204744ff57f2c876ef791cdf05aff17dd07e) · [查看版本提交](https://github.com/qiorz/aegisub-ohos/commit/2eea204744ff57f2c876ef791cdf05aff17dd07e)
+
+源码包包含本版移植内核、Boost 头文件、四份依赖源码归档及重链接脚本。在 Windows 英文路径解包后，按 [原生依赖及重链接说明](docs/OPEN-SOURCE.md) 准备依赖，用 DevEco Studio 26 正式版、SDK API 26 打开根目录，同步依赖。默认开发构建支持 arm64-v8a 和 x86_64；市场版只包含 arm64-v8a。签名请使用自己的配置，不要提交私钥或本机签名信息。
 
 Node.js 24 主机测试：
 
