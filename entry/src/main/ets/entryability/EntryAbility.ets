@@ -11,7 +11,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { i18n } from '@kit.LocalizationKit';
 import { AegisubCore } from '../core/AegisubCore';
-import { runWorkbenchProbe } from '../core/WorkbenchProbe';
+import { runWorkbenchProbe, runLongWaveProbe } from '../core/WorkbenchProbe';
 import { MediaFiles } from '../core/MediaFiles';
 import { PortSettings } from '../core/PortSettings';
 
@@ -69,6 +69,8 @@ export default class EntryAbility extends UIAbility {
   private checkProbe(want: Want): void {
     if (this.context.applicationInfo.debug && want.parameters?.['workbenchProbe'] === '1') {
       runWorkbenchProbe(this.context);
+    } else if (this.context.applicationInfo.debug && want.parameters?.['workbenchProbe'] === 'wave-2h') {
+      runLongWaveProbe(this.context);
     }
   }
 

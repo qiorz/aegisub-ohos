@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
+import { convertSrtBytes } from './SrtImport';
 
 export interface ImportedScript {
   path: string;
@@ -9,6 +10,8 @@ export interface ImportedScript {
 }
 
 const BLOCK_SIZE: number = 256 * 1024;
+const MAX_IMPORT_BYTES: number = 32 * 1024 * 1024;
+const TOO_LARGE: string = '文件过大（上限 32 MB）';
 
 function utf8(text: string): Uint8Array {
   return text.length === 0 ? new Uint8Array(0) : new util.TextEncoder().encodeInto(text);
@@ -59,6 +62,73 @@ async function replaceBytes(fd: number, bytes: Uint8Array): Promise<void> {
   }
 }
 
+function extensionOf(path: string): string {
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  const dot = path.lastIndexOf('.');
+  return dot > slash ? path.substring(dot).toLowerCase() : '';
+}
+
+function basenameOf(path: string): string {
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  return path.substring(slash + 1);
+}
+
+async function readFileBytes(path: string, maxBytes: number): Promise<Uint8Array> {
+  const file = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
+  try {
+    const size = (await fileIo.stat(file.fd)).size;
+    if (size > maxBytes) { throw new Error(TOO_LARGE); }
+    return await readBytes(file.fd, size);
+  } finally {
+    await fileIo.close(file);
+  }
+}
+
+function readLocalBytes(path: string, maxBytes: number): Uint8Array {
+  let file: fileIo.File | undefined = undefined;
+  try {
+    try {
+      file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+    } catch {
+      throw new Error('无法读取字幕文件，请检查文件是否存在和可访问');
+    }
+    if (file === undefined) { throw new Error('无法读取字幕文件，请检查文件是否存在和可访问'); }
+    const size = fileIo.statSync(file.fd).size;
+    if (size > maxBytes) { throw new Error(TOO_LARGE); }
+    if (size <= 0) { return new Uint8Array(0); }
+    const result = new Uint8Array(size);
+    const block = new ArrayBuffer(Math.min(size, BLOCK_SIZE));
+    let pos = 0;
+    while (pos < size) {
+      const want = Math.min(block.byteLength, size - pos);
+      const count = fileIo.readSync(file.fd, block, { offset: pos, length: want });
+      if (count <= 0) { throw new Error('文件读取不完整'); }
+      result.set(new Uint8Array(block, 0, count), pos);
+      pos += count;
+    }
+    return result;
+  } finally {
+    if (file !== undefined) { fileIo.closeSync(file); }
+  }
+}
+
+function writeLocalBytes(path: string, bytes: Uint8Array): void {
+  const file = fileIo.openSync(path, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+  try {
+    let pos = 0;
+    while (pos < bytes.length) {
+      const end = Math.min(pos + BLOCK_SIZE, bytes.length);
+      const block = bytes.buffer.slice(bytes.byteOffset + pos, bytes.byteOffset + end);
+      const count = fileIo.writeSync(file.fd, block);
+      if (count <= 0 || count > block.byteLength) { throw new Error('缓存写入不完整'); }
+      pos += count;
+    }
+    fileIo.fsyncSync(file.fd);
+  } finally {
+    fileIo.closeSync(file);
+  }
+}
+
 export class DocumentStore {
   private context: common.UIAbilityContext;
   private recoveryPath: string;
@@ -73,7 +143,7 @@ export class DocumentStore {
   async pickImport(): Promise<ImportedScript | null> {
     const options = new picker.DocumentSelectOptions();
     options.maxSelectNumber = 1;
-    options.fileSuffixFilters = ['字幕文件|.ass,.ssa'];
+    options.fileSuffixFilters = ['字幕文件|.ass,.ssa,.srt'];
     let uri: string;
     let name: string;
     try {
@@ -85,12 +155,17 @@ export class DocumentStore {
       throw new Error('无法选择字幕文件，请重新选择');
     }
     const suffix = name.slice(-4).toLowerCase();
-    if (suffix !== '.ass' && suffix !== '.ssa') { throw new Error('请选择 ASS 或 SSA 字幕'); }
-    const path = this.context.cacheDir + '/import-' + util.generateRandomUUID() + suffix;
+    if (suffix !== '.ass' && suffix !== '.ssa' && suffix !== '.srt') { throw new Error('请选择 ASS、SSA 或 SRT 字幕'); }
+    const key = util.generateRandomUUID();
+    // Only ASS/SSA ever reaches the cache on disk: SRT bytes are converted below and
+    // replaced in place, and MediaFiles.sweep already cleans import-*.ass/ssa.
+    const cacheSuffix = suffix === '.ssa' ? '.ssa' : '.ass';
+    const path = this.context.cacheDir + '/import-' + key + cacheSuffix;
     try {
       const source = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
       try {
         const size = (await fileIo.stat(source.fd)).size;
+        if (suffix === '.srt' && size > MAX_IMPORT_BYTES) { throw new Error(TOO_LARGE); }
         await fileIo.copyFile(source.fd, path);
         if ((await fileIo.stat(path)).size !== size || (await fileIo.stat(source.fd)).size !== size) {
           throw new Error('文件长度发生变化');
@@ -98,12 +173,99 @@ export class DocumentStore {
       } finally {
         await fileIo.close(source);
       }
-    } catch {
+    } catch (error) {
       removeQuietly(path);
+      if (error instanceof Error && error.message === TOO_LARGE) { throw error; }
       throw new Error('导入失败，请检查文件访问权限和可用空间');
+    }
+    if (suffix === '.srt') {
+      // The native SRT reader cannot auto-detect legacy encodings, escapes literal
+      // braces or parse dot-decimal millisecond timestamps.  Convert to ASS in the
+      // cache and hand the core a normal .ass file; the source SRT is never touched.
+      let ass = '';
+      try {
+        const bytes = await readFileBytes(path, MAX_IMPORT_BYTES);
+        ass = convertSrtBytes(bytes, name);
+      } catch (error) {
+        removeQuietly(path);
+        const detail = error instanceof Error ? error.message : '';
+        throw new Error(detail.length > 0 ? 'SRT 导入失败：' + detail : 'SRT 导入失败，请检查文件内容');
+      }
+      try {
+        writeLocalBytes(path, utf8(ass));
+      } catch {
+        removeQuietly(path);
+        throw new Error('导入失败，请检查可用空间');
+      }
+      this.imports.add(path);
+      return { path: path, name: name, uri: uri };
     }
     this.imports.add(path);
     return { path: path, name: name, uri: uri };
+  }
+
+  /**
+   * Prepare a cache-backed import from a readable local file when no picker is involved
+   * (on-device probes, share intents).  ASS/SSA are copied verbatim; SRT is decoded and
+   * converted to ASS first.  The returned path is always a sandbox copy, so saving can
+   * never overwrite `rawPath`; call removeImport(result.path) when finished.
+   *
+   * Typical probe use:
+   *   const input = store.prepareLocalFile(srtPath, 'sample.srt', srtPath);
+   *   try { session.importFile(input); } finally { store.removeImport(input.path); }
+   */
+  prepareLocalFile(rawPath: string, name: string = '', uri: string = ''): ImportedScript {
+    if (rawPath.length === 0) { throw new Error('找不到本地字幕文件'); }
+    const displayName = name.length > 0 ? name : basenameOf(rawPath);
+    const rawExt = extensionOf(rawPath);
+    const nameExt = extensionOf(displayName);
+    let kind = '';
+    if (rawExt === '.srt' || rawExt === '.ass' || rawExt === '.ssa') { kind = rawExt; }
+    else if (nameExt === '.srt' || nameExt === '.ass' || nameExt === '.ssa') { kind = nameExt; }
+    if (kind.length === 0) { throw new Error('请选择 ASS、SSA 或 SRT 字幕'); }
+    const key = util.generateRandomUUID();
+    const sourceUri = uri.length > 0 ? uri : rawPath;
+    if (kind === '.srt') {
+      let bytes: Uint8Array;
+      try {
+        bytes = readLocalBytes(rawPath, MAX_IMPORT_BYTES);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : '';
+        throw new Error(detail.length > 0 ? 'SRT 导入失败：' + detail : 'SRT 导入失败，无法读取文件');
+      }
+      let ass = '';
+      try {
+        ass = convertSrtBytes(bytes, displayName);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : '';
+        throw new Error(detail.length > 0 ? 'SRT 导入失败：' + detail : 'SRT 导入失败，请检查文件内容');
+      }
+      const assPath = this.context.cacheDir + '/import-' + key + '.ass';
+      try {
+        writeLocalBytes(assPath, utf8(ass));
+      } catch {
+        removeQuietly(assPath);
+        throw new Error('导入失败，请检查可用空间');
+      }
+      this.imports.add(assPath);
+      return { path: assPath, name: displayName, uri: sourceUri };
+    }
+    let raw: Uint8Array;
+    try {
+      raw = readLocalBytes(rawPath, MAX_IMPORT_BYTES);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : '';
+      throw new Error(detail.length > 0 ? '导入失败：' + detail : '导入失败，无法读取字幕文件');
+    }
+    const path = this.context.cacheDir + '/import-' + key + kind;
+    try {
+      writeLocalBytes(path, raw);
+    } catch {
+      removeQuietly(path);
+      throw new Error('导入失败，请检查可用空间');
+    }
+    this.imports.add(path);
+    return { path: path, name: displayName, uri: sourceUri };
   }
 
   removeImport(path: string): void {

@@ -178,3 +178,32 @@ test("历史容量有界且重做可达最新版本", () => {
   while (c.redo()) {}
   assert.equal(c.lineAt(0).text, "99");
 });
+
+test("批量调整、删合、拆分各记一次，保留未修改行身份", () => {
+  const c = make(); c.openText("甲\n乙\n丙");
+  const rows = c.lines();
+  assert.equal(c.commitBatch(rows, "无改动"), false);
+  assert.equal(c.undoDepth, 0);
+  const changed = rows.map(r => ({ ...r, start: 120, end: 2120, style: "注释" }));
+  assert.equal(c.commitBatch(changed, "批改"), true);
+  assert.deepEqual(c.lines(), changed); assert.equal(c.undoDepth, 1);
+  const merge = [{ ...changed[0], text: "甲\\N乙" }, changed[2]];
+  c.commitBatch(merge, "合并"); assert.deepEqual(c.lines(), merge);
+  assert.equal(c.undo(), true); assert.deepEqual(c.lines(), changed);
+  const split = [{ ...changed[0], end: 1000 }, { ...changed[0], id: -1, start: 1000, text: "新行" }, ...changed.slice(1)];
+  c.commitBatch(split, "拆分"); const after = c.lines();
+  assert.equal(after.length, 4); assert.ok(after[1].id > 0);
+  assert.deepEqual(after[1], { ...split[1], id: after[1].id });
+  assert.deepEqual(after.slice(2), changed.slice(1));
+  assert.ok(c.undo()); assert.deepEqual(c.lines(), changed);
+  assert.ok(c.undo()); assert.deepEqual(c.lines(), rows);
+});
+
+test("批量失败不会污染文档、历史或重做栈", () => {
+  const c = make(); c.openText("甲\n乙"); const rows = c.lines();
+  c.setLineText(0, "可重做"); c.undo();
+  assert.throws(() => c.commitBatch([{ ...rows[0], text: "X" }, { ...rows[1], text: "throw" }], "失败"));
+  assert.throws(() => c.commitBatch([rows[1], rows[0]], "错序"));
+  assert.deepEqual(c.lines(), rows); assert.equal(c.undoDepth, 0);
+  assert.ok(c.redo()); assert.equal(c.lines()[0].text, "可重做");
+});

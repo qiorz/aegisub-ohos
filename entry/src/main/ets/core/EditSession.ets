@@ -78,6 +78,8 @@ export class EditSession {
 
   importFile(input: ImportedScript): void {
     // The picker URI is an immutable source identity, never a save destination.
+    // For SRT, DocumentStore already converted the file into a cached ASS script,
+    // so the core only ever parses ASS here and the original SRT stays untouched.
     this.core.openFile(input.path);
     this.name = input.name;
     this.source = input.uri;
@@ -92,7 +94,7 @@ export class EditSession {
     let target = this.target;
     if (!target || asNew) {
       const suffix = this.source && !target ? '-编辑版.ass' : (asNew ? '-副本.ass' : '.ass');
-      const name = this.name.replace(/\.(ass|ssa)$/i, '') + suffix;
+      const name = this.name.replace(/\.(ass|ssa|srt)$/i, '') + suffix;
       target = await this.store.saveAs(data, name, this.source);
       if (!target) { return false; }
     } else {
@@ -101,7 +103,9 @@ export class EditSession {
     }
     if (revision !== this.core.revision()) { throw new Error('写入期间稿件已变化，请重新保存'); }
     this.target = target;
-    const basename = target.substring(target.lastIndexOf('/') + 1);
+    let slash = target.lastIndexOf('/');
+    if (slash < 0) { slash = target.lastIndexOf('\\'); }
+    const basename = target.substring(slash + 1);
     try { this.name = decodeURIComponent(basename); } catch { this.name = basename; }
     this.core.markPersisted();
     this.restored = false;
@@ -109,7 +113,9 @@ export class EditSession {
   }
 
   async export(): Promise<boolean> {
-    const name = this.name.replace(/\.(ass|ssa)$/i, '') + '.srt';
+    const base = this.name.replace(/\.(ass|ssa|srt)$/i, '');
+    // Importing sample.srt must not make the default export picker point back at sample.srt.
+    const name = /\.srt$/i.test(this.name) ? base + '-导出.srt' : base + '.srt';
     return (await this.store.saveAs(exportSrt(this.core.lines()), name, this.source)).length > 0;
   }
 

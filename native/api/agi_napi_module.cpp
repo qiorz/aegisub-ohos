@@ -1644,6 +1644,159 @@ napi_value js_decode_peaks(napi_env env, napi_callback_info info) {
 	return nullptr;
 }
 
+/// waveStart(fd, duration, columns): start an incremental waveform job.
+///
+/// The descriptor is duplicated inside the native job, so the caller closes its own
+/// copy immediately.  Only the integer job id crosses into the worker result; no
+/// native handle is ever wrapped in a JS object or shared between runtimes.
+napi_value js_wave_start(napi_env env, napi_callback_info info) {
+	size_t argc = 3;
+	napi_value argv[3] = {};
+	napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+	const int fd = argc == 3 ? get_int32(env, argv[0], -1) : -1;
+	const int duration = argc == 3 ? get_int32(env, argv[1]) : 0;
+	const int columns = argc == 3 ? get_int32(env, argv[2]) : 0;
+	if (fd < 0 || !ValidWaveRequest(duration, columns) || fd != get_double(env, argv[0], -1) ||
+	    duration != get_double(env, argv[1]) || columns != get_double(env, argv[2])) {
+		napi_throw_range_error(env, nullptr, "Invalid waveform request");
+		return nullptr;
+	}
+	std::string error;
+	const int32_t id = WaveJobStart(fd, duration, columns, &error);
+	if (id <= 0) {
+		napi_throw_error(env, nullptr, (std::string("waveStart: ") + error).c_str());
+		return nullptr;
+	}
+	return make_int32(env, id);
+}
+
+/// waveStep(job, budgetMs): advance a job and return peaks finalised since the last
+/// call, as { done, cancelled, columns, peaks }.  `columns` is the total number of
+/// finalised columns, so a caller can verify the delta matches `peaks.length / 2`.
+napi_value js_wave_step(napi_env env, napi_callback_info info) {
+	size_t argc = 2;
+	napi_value argv[2] = {};
+	napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+	const int job = argc == 2 ? get_int32(env, argv[0], -1) : -1;
+	const int budget = argc == 2 ? get_int32(env, argv[1], 0) : 0;
+	if (job <= 0 || job != get_double(env, argv[0], -1) || budget < 50 || budget > 2000 ||
+	    budget != get_double(env, argv[1], -1)) {
+		napi_throw_range_error(env, nullptr, "Invalid waveform step request");
+		return nullptr;
+	}
+	WaveJobStepResult result;
+	std::string error;
+	if (!WaveJobStep(job, budget, &result, &error)) {
+		WaveJobRelease(job);
+		napi_throw_error(env, nullptr, (std::string("waveStep: ") + error).c_str());
+		return nullptr;
+	}
+	const int count = result.to_column >= result.from_column ? result.to_column - result.from_column : 0;
+	const size_t floats = static_cast<size_t>(count) * 2;
+	// Some NAPI implementations reject a zero-length ArrayBuffer; allocate one float
+	// and expose a length-zero view in that case.
+	const size_t alloc = floats > 0 ? floats : 1;
+	void *data = nullptr;
+	napi_value buffer = nullptr, peaks = nullptr, out = nullptr;
+	if (napi_create_arraybuffer(env, alloc * sizeof(float), &data, &buffer) != napi_ok ||
+	    napi_create_typedarray(env, napi_float32_array, floats, buffer, 0, &peaks) != napi_ok) {
+		WaveJobRelease(job);
+		napi_throw_error(env, nullptr, "Could not allocate waveform peaks");
+		return nullptr;
+	}
+	if (floats &&
+	    (!data || !WaveJobCopy(job, result.from_column, result.to_column, static_cast<float *>(data)))) {
+		WaveJobRelease(job);
+		napi_throw_error(env, nullptr, "Could not read waveform peaks");
+		return nullptr;
+	}
+	if (napi_create_object(env, &out) != napi_ok) {
+		WaveJobRelease(job);
+		return nullptr;
+	}
+	set_bool(env, out, "done", result.done);
+	set_bool(env, out, "cancelled", result.cancelled);
+	set_int32(env, out, "columns", result.to_column);
+	set(env, out, "peaks", peaks);
+	// A finished job carries a multi-megabyte peak buffer; release it before the
+	// worker returns so an idle finished job retains no memory.
+	if (result.done || result.cancelled)
+		WaveJobRelease(job);
+	return out;
+}
+
+/// Run on the decoder queue after the last step, never on the UI thread.
+napi_value js_wave_release(napi_env env, napi_callback_info info) {
+	size_t argc = 1;
+	napi_value argv[1] = {};
+	napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+	if (argc == 1) WaveJobRelease(get_int32(env, argv[0], -1));
+	return nullptr;
+}
+
+/// Same cache integrity check as v1, without iterating millions of bytes in ArkTS.
+napi_value js_wave_checksum(napi_env env, napi_callback_info info) {
+	size_t argc = 1, length = 0;
+	napi_value argv[1] = {};
+	napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+	void *data = nullptr;
+	if (argc != 1 || napi_get_arraybuffer_info(env, argv[0], &data, &length) != napi_ok || !data) {
+		napi_throw_type_error(env, nullptr, "Expected a waveform buffer");
+		return nullptr;
+	}
+	const auto *bytes = static_cast<const uint8_t *>(data);
+	uint32_t hash = 0x811c9dc5u;
+	for (size_t i = 0; i < length; ++i)
+		hash = (hash ^ bytes[i]) * 16777619u;
+	return make_double(env, hash);
+}
+
+/// Use explicit byte lengths on both sides of the bridge. Never infer the number
+/// of floats from the TypedArray length reported by a platform adapter.
+napi_value js_wave_overview(napi_env env, napi_callback_info info) {
+	size_t argc = 2, bytes = 0, capacity = 0;
+	napi_value argv[2] = {};
+	napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+	void *data = nullptr, *dest = nullptr;
+	constexpr size_t pair_bytes = 2 * sizeof(float);
+	if (argc != 2 || napi_get_arraybuffer_info(env, argv[0], &data, &bytes) != napi_ok ||
+	    napi_get_arraybuffer_info(env, argv[1], &dest, &capacity) != napi_ok ||
+	    !data || !dest || data == dest || !bytes || bytes % pair_bytes ||
+	    capacity != ((bytes / pair_bytes + 63) / 64) * pair_bytes) {
+		napi_throw_range_error(env, nullptr, "Invalid waveform overview buffers");
+		return nullptr;
+	}
+	const size_t count = capacity / pair_bytes;
+	const size_t length = bytes / sizeof(float);
+	const auto *src = static_cast<const float *>(data);
+	auto *peaks = static_cast<float *>(dest);
+	for (size_t i = 0; i < count; ++i) {
+		float low = 0, high = 0;
+		for (size_t j = i * 128; j < length && j < (i + 1) * 128; j += 2) {
+			if (src[j] < low) low = src[j];
+			if (src[j + 1] > high) high = src[j + 1];
+		}
+		peaks[2 * i] = low;
+		peaks[2 * i + 1] = high;
+	}
+	return nullptr;
+}
+
+/// waveCancel(job): request cancellation.  Safe from the UI thread while a TaskPool
+/// worker is inside waveStep; the step observes the flag at its next 2 ms poll.
+napi_value js_wave_cancel(napi_env env, napi_callback_info info) {
+	size_t argc = 1;
+	napi_value argv[1] = {};
+	napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+	const int job = argc == 1 ? get_int32(env, argv[0], -1) : -1;
+	if (job <= 0 || job != get_double(env, argv[0], -1)) {
+		napi_throw_range_error(env, nullptr, "Invalid waveform job");
+		return nullptr;
+	}
+	WaveJobCancel(job);
+	return nullptr;
+}
+
 /// audioWaveform(audio, startMs, msPerColumn, columns, amplitude): peaks and averages.
 ///
 /// Returns { peaks: Float32Array, averages: Float32Array }, each 2 * columns long, so
@@ -3528,6 +3681,14 @@ napi_value Init(napi_env env, napi_value exports) {
 		// Audio and playback.  Handles are napi_wrap'd objects, so the lifetime of the
 		// native source is tied to the JS value that received it.
 		{"decodePeaks", nullptr, js_decode_peaks, nullptr, nullptr, nullptr, napi_default, nullptr},
+		// Incremental long-video waveform jobs.  The decoder state stays in native
+		// process memory keyed by a small integer; only peaks cross between runtimes.
+		{"waveStart", nullptr, js_wave_start, nullptr, nullptr, nullptr, napi_default, nullptr},
+		{"waveStep", nullptr, js_wave_step, nullptr, nullptr, nullptr, napi_default, nullptr},
+		{"waveCancel", nullptr, js_wave_cancel, nullptr, nullptr, nullptr, napi_default, nullptr},
+		{"waveRelease", nullptr, js_wave_release, nullptr, nullptr, nullptr, napi_default, nullptr},
+		{"waveChecksum", nullptr, js_wave_checksum, nullptr, nullptr, nullptr, napi_default, nullptr},
+		{"waveOverview", nullptr, js_wave_overview, nullptr, nullptr, nullptr, napi_default, nullptr},
 		{"audioOpen", nullptr, js_audio_open, nullptr, nullptr, nullptr, napi_default, nullptr},
 		{"audioClose", nullptr, js_audio_close, nullptr, nullptr, nullptr, napi_default, nullptr},
 		{"audioInfo", nullptr, js_audio_info, nullptr, nullptr, nullptr, napi_default, nullptr},

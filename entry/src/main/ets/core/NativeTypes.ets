@@ -254,6 +254,22 @@ export interface NativeWaveform {
   averages: Float32Array;
 }
 
+/**
+ * One bounded step of a long-video waveform job.
+ *
+ * `peaks` holds (min, max) pairs finalised since the previous step, in column order;
+ * `columns` is the total number of finalised columns, so after n steps
+ * sum(peaks.length / 2) === columns.  `done` is true when the stream ended or every
+ * column is full (possibly before `columns` when the audio is shorter than the video).
+ * `cancelled` is true when waveCancel was observed.
+ */
+export interface NativeWaveStep {
+  done: boolean;
+  cancelled: boolean;
+  columns: number;
+  peaks: Float32Array;
+}
+
 /** A transport control's polled state. */
 export interface NativePlayerState {
   playing: boolean;
@@ -791,7 +807,28 @@ export interface AegisubNative {  /** Core version, e.g. "3.5.0-ohos.1". */
    * Throws on failure with the reason in the message.
    */
   audioOpen(path: string): NativeAudio;
+  /**
+   * Synchronous one-shot peaks for small clips, kept for compatibility.  Long videos
+   * must use waveStart/waveStep so no single TaskPool call decodes the whole track.
+   * The descriptor is borrowed and duplicated by the job.
+   */
   decodePeaks(fd: number, duration: number, columns: number): Float32Array;
+  /**
+   * Start an incremental waveform job.  Returns a positive native job id; duration
+   * and columns must satisfy the same limits as waveColumns() (max 3h + 1 min, every
+   * column at most 5 ms).  Throws when the media has no decodable audio track.
+   */
+  waveStart(fd: number, duration: number, columns: number): number;
+  /**
+   * Advance the job for at most `budgetMs` (50..2000).  Returns only newly finalised
+   * peaks; finished/cancelled jobs release their native peak buffer before returning.
+   */
+  waveStep(job: number, budgetMs: number): NativeWaveStep;
+  /** Request cancellation; safe from the UI thread while a worker is inside waveStep. */
+  waveCancel(job: number): void;
+  waveRelease(job: number): void;
+  waveChecksum(buffer: ArrayBuffer): number;
+  waveOverview(input: ArrayBuffer, output: ArrayBuffer): void;
 
   /** Release a source. A player created from it keeps working: they share ownership. */
   audioClose(audio: NativeAudio): void;

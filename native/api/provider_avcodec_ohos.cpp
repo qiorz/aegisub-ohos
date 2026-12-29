@@ -73,6 +73,7 @@ bool DecodeAVCodecPeaks(int, int, int, float *) { return false; }
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -425,11 +426,18 @@ struct StreamingPeaks {
 		const int64_t end = frames + size / frame_bytes;
 		const int64_t numerator = int64_t(duration_ms) * pcm.sample_rate;
 		const int64_t denominator = int64_t(columns) * 1000;
-		// Even at 768 kHz, 31 minutes * 372000 columns fits in int64_t.
+		// Split numerator = q * denominator + r before multiplying by the column.
+		// A three-hour film at 768 kHz has column * numerator > 2^63, which would
+		// overflow the direct formula; the decomposed form stays well inside int64_t
+		// (column * r <= 4.8e15) and is exactly the same rational mapping.
+		const int64_t q = numerator / denominator;
+		const int64_t r = numerator % denominator;
 		while (column < columns) {
-			const int64_t first = column * numerator / denominator;
+			const int64_t col = column;
+			const int64_t first = col * q + (col * r) / denominator;
 			if (first >= end) break;
-			const int64_t last = ((column + 1) * numerator + denominator - 1) / denominator;
+			const int64_t next_column = col + 1;
+			const int64_t last = next_column * q + (next_column * r + denominator - 1) / denominator;
 			float &low = values[column * 2];
 			float &high = values[column * 2 + 1];
 			for (int64_t i = std::max(first, frames); i < std::min(last, end); ++i) {
@@ -937,14 +945,436 @@ std::shared_ptr<DecodedAudio> decode_file(const char *filename, int64_t *out_tra
 	return decoded;
 }
 
+/// One incremental waveform job.  See provider_avcodec.h for the contract.
+///
+/// The job owns a single synchronous decoder and advances it for a bounded slice of
+/// time per WaveJobStep.  Peaks are accumulated directly in `values` by the same
+/// StreamingPeaks arithmetic the old one-shot path used, so a step boundary never
+/// changes a column: it only pauses between output buffers.  No decoded PCM is kept
+/// beyond the output buffer being consumed, which is what keeps a three-hour film at
+/// tens of megabytes instead of gigabytes.
+struct WaveJob {
+	int32_t id = 0;
+	int duration_ms = 0;
+	int columns = 0;
+	uint32_t track = 0;
+	std::vector<float> values;
+	StreamingPeaks peaks;
+	FdGuard fd;
+	SourceGuard source;
+	DemuxerGuard demuxer;
+	CodecPtr codec{nullptr, destroy_codec};
+	DecodedAudio pcm;
+	bool started = false;
+	bool input_done = false;
+	bool output_done = false;
+	bool failed = false;
+	std::string error;
+	int stalled_polls = 0;
+	/// Columns already handed to the caller; WaveJobCopy serves only newer ones.
+	int taken = 0;
+	/// Time spent inside stepping without producing output.  Wall time between steps
+	/// (for example while the app is in the background) is deliberately not counted.
+	std::chrono::milliseconds no_progress{0};
+	std::chrono::steady_clock::time_point last_tick;
+	std::atomic<bool> cancel{false};
+	std::atomic<bool> running{false};
+
+	~WaveJob() {
+		// Destroying a running codec is not defined to work.
+		if (codec && started)
+			OH_AudioCodec_Stop(codec.get());
+		codec.reset();
+	}
+};
+
+std::mutex g_wave_lifecycle;
+std::shared_ptr<WaveJob> g_wave_job;
+int32_t g_wave_next_id = 0;
+
+/// Refresh the layout from the running decoder, tolerating an absent description.
+/// Used at start-up and after a STREAM_CHANGED event; refuses a layout the peak
+/// accumulator cannot interpret.
+bool read_wave_layout(OH_AVCodec *codec, DecodedAudio *out, std::string *error) {
+	FormatGuard description;
+	description.p = OH_AudioCodec_GetOutputDescription(codec);
+	if (description.p) {
+		int32_t rate = 0, channels = 0, sample_format = SAMPLE_S16LE;
+		OH_AVFormat_GetIntValue(description.p, OH_MD_KEY_AUD_SAMPLE_RATE, &rate);
+		OH_AVFormat_GetIntValue(description.p, OH_MD_KEY_AUD_CHANNEL_COUNT, &channels);
+		OH_AVFormat_GetIntValue(description.p, OH_MD_KEY_AUDIO_SAMPLE_FORMAT, &sample_format);
+		if (rate > 0) out->sample_rate = rate;
+		if (channels > 0) out->channels = channels;
+		const char *name = "unknown";
+		if (!describe_sample_format(sample_format, &out->bytes_per_sample, &out->is_float, &name)) {
+			*error = std::string("unsupported decoder output format: ") + name;
+			return false;
+		}
+	}
+	if (out->channels <= 0 || out->sample_rate <= 0) {
+		*error = "the decoder did not report a usable PCM layout";
+		return false;
+	}
+	return true;
+}
+
+/// Open one decoder for a job.  Failure leaves cleanup to the caller's unique_ptr.
+bool wave_job_open(WaveJob &job, int source_fd, int duration_ms, int columns, std::string *error) {
+	if (source_fd < 0 || !ValidWaveRequest(duration_ms, columns)) {
+		*error = "invalid waveform request";
+		return false;
+	}
+	job.duration_ms = duration_ms;
+	job.columns = columns;
+	job.values.assign(static_cast<size_t>(columns) * 2, 0.0f);
+	job.peaks.duration_ms = duration_ms;
+	job.peaks.columns = columns;
+	job.peaks.values = job.values.data();
+
+	job.fd.fd = dup(source_fd);
+	if (job.fd.fd < 0) {
+		*error = "could not duplicate the media descriptor";
+		return false;
+	}
+	struct stat st = {};
+	if (fstat(job.fd.fd, &st) != 0 || st.st_size <= 0) {
+		*error = "could not stat the media file";
+		return false;
+	}
+	job.source.p = OH_AVSource_CreateWithFD(job.fd.fd, 0, static_cast<int64_t>(st.st_size));
+	if (!job.source.p) {
+		*error = "could not open the media source";
+		return false;
+	}
+	job.demuxer.p = OH_AVDemuxer_CreateWithSource(job.source.p);
+	if (!job.demuxer.p) {
+		*error = "could not create the demuxer";
+		return false;
+	}
+
+	std::string mime;
+	int32_t rate = 0;
+	int32_t channels = 0;
+	if (!find_audio_track(job.source.p, &job.track, &mime, &rate, &channels)) {
+		*error = "the media has no audio track";
+		return false;
+	}
+	if (OH_AVDemuxer_SelectTrackByID(job.demuxer.p, job.track) != AV_ERR_OK) {
+		*error = "could not select the audio track";
+		return false;
+	}
+	job.pcm.sample_rate = rate > 0 ? rate : 0;
+	job.pcm.channels = channels > 0 ? channels : 0;
+	job.pcm.bytes_per_sample = 2;
+
+	FormatGuard format;
+	format.p = OH_AVSource_GetTrackFormat(job.source.p, job.track);
+	if (!format.p || !OH_AVFormat_SetIntValue(format.p, OH_MD_KEY_ENABLE_SYNC_MODE, 1) ||
+	    !OH_AVFormat_SetIntValue(format.p, OH_MD_KEY_AUDIO_SAMPLE_FORMAT, SAMPLE_S16LE)) {
+		*error = "the track did not accept synchronous waveform decoding";
+		return false;
+	}
+	job.codec.reset(OH_AudioCodec_CreateByMime(mime.c_str(), false));
+	if (!job.codec) {
+		*error = "could not create the audio decoder";
+		return false;
+	}
+	if (OH_AudioCodec_Configure(job.codec.get(), format.p) != AV_ERR_OK) {
+		*error = "could not configure the audio decoder";
+		return false;
+	}
+	if (OH_AudioCodec_Prepare(job.codec.get()) != AV_ERR_OK) {
+		*error = "could not prepare the audio decoder";
+		return false;
+	}
+	if (OH_AudioCodec_Start(job.codec.get()) != AV_ERR_OK) {
+		*error = "could not start the audio decoder";
+		return false;
+	}
+	job.started = true;
+
+	if (!read_wave_layout(job.codec.get(), &job.pcm, error))
+		return false;
+	job.last_tick = std::chrono::steady_clock::now();
+	return true;
+}
+
+/// Advance a job for at most `budget_ms`.  The StopOnExit equivalent is WaveJob's
+/// destructor: Release (or the next Start) stops a started codec before destroying it.
+bool wave_job_advance(WaveJob &job, int budget_ms, WaveJobStepResult *result, std::string *error) {
+	using Clock = std::chrono::steady_clock;
+	const auto step_deadline = Clock::now() + std::chrono::milliseconds(budget_ms);
+	const int64_t timeout_us = 2000;
+	job.last_tick = Clock::now();
+	while (!job.output_done) {
+		if (job.cancel.load()) {
+			result->cancelled = true;
+			result->done = true;
+			break;
+		}
+		const auto now = Clock::now();
+		job.no_progress += std::chrono::duration_cast<std::chrono::milliseconds>(now - job.last_tick);
+		job.last_tick = now;
+		if (job.no_progress >= std::chrono::seconds(10)) {
+			job.failed = true;
+			job.error = "waveform decoder made no progress for 10 s";
+			break;
+		}
+		if (now >= step_deadline)
+			break;
+
+		// --- input ----------------------------------------------------------
+		if (!job.input_done) {
+			uint32_t index = 0;
+			const OH_AVErrCode rc = OH_AudioCodec_QueryInputBuffer(job.codec.get(), &index, timeout_us);
+			if (rc == AV_ERR_TRY_AGAIN_LATER || rc == AV_ERR_STREAM_CHANGED) {
+				// Nothing to do this instant; the output half below still progresses.
+			} else if (rc == AV_ERR_OK) {
+				OH_AVBuffer *buffer = OH_AudioCodec_GetInputBuffer(job.codec.get(), index);
+				if (!buffer) {
+					job.failed = true;
+					job.error = "GetInputBuffer returned null for index " + std::to_string(index);
+					break;
+				}
+				const OH_AVErrCode read = OH_AVDemuxer_ReadSampleBuffer(job.demuxer.p, job.track, buffer);
+				OH_AVCodecBufferAttr attr = {};
+				if (read != AV_ERR_OK) {
+					if (read != AV_ERR_UNKNOWN) {
+						job.failed = true;
+						job.error = "ReadSampleBuffer failed with " + std::to_string(static_cast<int>(read));
+						break;
+					}
+					// At end of file the demuxer reports AV_ERR_UNKNOWN; a zero-length
+					// EOS-flagged buffer is the signal the decoder waits for.
+					attr.flags = AVCODEC_BUFFER_FLAGS_EOS;
+					if (OH_AVBuffer_SetBufferAttr(buffer, &attr) != AV_ERR_OK) {
+						job.failed = true;
+						job.error = "could not mark end of stream";
+						break;
+					}
+				} else if (OH_AVBuffer_GetBufferAttr(buffer, &attr) != AV_ERR_OK) {
+					job.failed = true;
+					job.error = "could not read input buffer flags";
+					break;
+				}
+				job.input_done = (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) != 0;
+				if (OH_AudioCodec_PushInputBuffer(job.codec.get(), index) != AV_ERR_OK) {
+					job.failed = true;
+					job.error = "PushInputBuffer failed";
+					break;
+				}
+			} else {
+				job.failed = true;
+				job.error = "QueryInputBuffer failed with " + std::to_string(static_cast<int>(rc));
+				break;
+			}
+		}
+
+		// --- output ---------------------------------------------------------
+		uint32_t index = 0;
+		const OH_AVErrCode rc = OH_AudioCodec_QueryOutputBuffer(job.codec.get(), &index, timeout_us);
+		if (rc == AV_ERR_TRY_AGAIN_LATER) {
+			if (++job.stalled_polls > 20000) {
+				job.failed = true;
+				job.error = "the decoder stopped producing output";
+				break;
+			}
+			continue;
+		}
+		if (rc == AV_ERR_STREAM_CHANGED) {
+			// Same rule as the old streaming path: accept a reported layout if no
+			// frames were placed yet or the sample rate is unchanged; never reframe
+			// columns already placed, because that would shift the whole envelope.
+			const int32_t previous_rate = job.pcm.sample_rate;
+			if (!read_wave_layout(job.codec.get(), &job.pcm, &job.error) ||
+			    (job.peaks.frames && job.pcm.sample_rate != previous_rate)) {
+				job.failed = true;
+				if (job.error.empty())
+					job.error = "the audio layout changed during waveform decoding";
+				break;
+			}
+			continue;
+		}
+		if (rc != AV_ERR_OK) {
+			job.failed = true;
+			job.error = "QueryOutputBuffer failed with " + std::to_string(static_cast<int>(rc));
+			break;
+		}
+		job.stalled_polls = 0;
+		OH_AVBuffer *buffer = OH_AudioCodec_GetOutputBuffer(job.codec.get(), index);
+		OH_AVCodecBufferAttr attr = {};
+		bool valid = buffer && OH_AVBuffer_GetBufferAttr(buffer, &attr) == AV_ERR_OK && attr.size >= 0;
+		if (valid && attr.size > 0) {
+			const uint8_t *addr = OH_AVBuffer_GetAddr(buffer);
+			const int32_t capacity = OH_AVBuffer_GetCapacity(buffer);
+			valid = addr && attr.offset >= 0 && capacity >= attr.offset &&
+			        attr.size <= capacity - attr.offset &&
+			        job.peaks.append(job.pcm, addr + attr.offset, attr.size);
+			if (valid) {
+				job.no_progress = std::chrono::milliseconds(0);
+				job.last_tick = Clock::now();
+			}
+		}
+		if (OH_AudioCodec_FreeOutputBuffer(job.codec.get(), index) != AV_ERR_OK || !valid) {
+			job.failed = true;
+			job.error = "could not consume a decoded waveform buffer";
+			break;
+		}
+		job.output_done = (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) || job.peaks.column == job.peaks.columns;
+	}
+	if (job.failed) {
+		*error = job.error;
+		return false;
+	}
+	result->from_column = job.taken;
+	result->to_column = job.peaks.column;
+	job.taken = job.peaks.column;
+	result->done = job.output_done || result->cancelled;
+	return true;
+}
+
 } // namespace
+
+int32_t WaveJobStart(int fd, int duration_ms, int columns, std::string *error) {
+	if (error)
+		error->clear();
+	if (fd < 0 || !ValidWaveRequest(duration_ms, columns)) {
+		if (error)
+			*error = "invalid waveform request";
+		return 0;
+	}
+	{
+		std::lock_guard<std::mutex> lock(g_wave_lifecycle);
+		if (g_wave_job && g_wave_job->running.load()) {
+			if (error)
+				*error = "another waveform job is still running";
+			return 0;
+		}
+	}
+	std::unique_ptr<WaveJob> job(new WaveJob());
+	std::string open_error;
+	if (!wave_job_open(*job, fd, duration_ms, columns, &open_error)) {
+		if (error)
+			*error = open_error;
+		return 0;
+	}
+	// Stop a superseded codec only after the lifecycle lock has been released.
+	std::shared_ptr<WaveJob> previous;
+	std::lock_guard<std::mutex> lock(g_wave_lifecycle);
+	if (g_wave_job && g_wave_job->running.load()) {
+		if (error)
+			*error = "another waveform job is still running";
+		return 0;
+	}
+	previous = std::move(g_wave_job);
+	if (++g_wave_next_id <= 0)
+		g_wave_next_id = 1;
+	job->id = g_wave_next_id;
+	g_wave_job = std::move(job);
+	return g_wave_job->id;
+}
+
+bool WaveJobStep(int32_t job_id, int budget_ms, WaveJobStepResult *result, std::string *error) {
+	std::string local_error;
+	if (!error)
+		error = &local_error;
+	if (!result || budget_ms < 50 || budget_ms > 2000) {
+		*error = "invalid waveform step request";
+		return false;
+	}
+	*result = {};
+	std::shared_ptr<WaveJob> job;
+	{
+		std::lock_guard<std::mutex> lock(g_wave_lifecycle);
+		job = g_wave_job;
+		if (!job || job->id != job_id) {
+			*error = "the waveform job is not active";
+			return false;
+		}
+		bool expected = false;
+		if (!job->running.compare_exchange_strong(expected, true)) {
+			*error = "the waveform job is already stepping";
+			return false;
+		}
+	}
+	bool ok = false;
+	try {
+		ok = wave_job_advance(*job, budget_ms, result, error);
+	} catch (...) {
+		*error = "waveform decoding failed";
+		ok = false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(g_wave_lifecycle);
+		job->running.store(false);
+	}
+	return ok;
+}
+
+bool WaveJobCopy(int32_t job_id, int from_column, int to_column, float *out) {
+	if (!out)
+		return false;
+	std::shared_ptr<WaveJob> job;
+	{
+		std::lock_guard<std::mutex> lock(g_wave_lifecycle);
+		job = g_wave_job;
+	}
+	if (!job || job->id != job_id)
+		return false;
+	if (from_column < 0 || to_column < from_column || to_column > job->columns ||
+	    to_column > job->peaks.column)
+		return false;
+	const size_t count = static_cast<size_t>(to_column - from_column) * 2;
+	if (count)
+		std::memcpy(out, job->values.data() + static_cast<size_t>(from_column) * 2,
+		            count * sizeof(float));
+	return true;
+}
+
+void WaveJobCancel(int32_t job_id) {
+	std::lock_guard<std::mutex> lock(g_wave_lifecycle);
+	if (g_wave_job && g_wave_job->id == job_id) {
+		auto *job = g_wave_job.get();
+		job->cancel.store(true);
+	}
+}
+
+void WaveJobRelease(int32_t job_id) {
+	std::shared_ptr<WaveJob> retired;
+	std::lock_guard<std::mutex> lock(g_wave_lifecycle);
+	if (g_wave_job && g_wave_job->id == job_id && !g_wave_job->running.load())
+		retired = std::move(g_wave_job);
+}
 
 bool DecodeAVCodecPeaks(int fd, int duration_ms, int columns, float *values) {
 	if (fd < 0 || !values || !ValidWaveRequest(duration_ms, columns))
 		return false;
-	std::fill_n(values, columns * 2, 0.0f);
-	StreamingPeaks peaks{duration_ms, columns, values};
-	return decode_file(nullptr, nullptr, &peaks, fd) != nullptr;
+	std::fill_n(values, static_cast<size_t>(columns) * 2, 0.0f);
+	std::string error;
+	const int32_t id = WaveJobStart(fd, duration_ms, columns, &error);
+	if (id <= 0)
+		return false;
+	WaveJobStepResult result;
+	bool ok = false;
+	for (;;) {
+		result = {};
+		if (!WaveJobStep(id, 1000, &result, &error))
+			break;
+		if (result.cancelled)
+			break;
+		if (result.done) {
+			ok = true;
+			break;
+		}
+	}
+	if (ok)
+		ok = WaveJobCopy(id, 0, result.to_column, values);
+	// An audio track that produced no frames is "no waveform", matching the old
+	// decode_file(...) != nullptr behaviour.
+	if (ok && result.to_column <= 0)
+		ok = false;
+	WaveJobRelease(id);
+	return ok;
 }
 
 std::unique_ptr<agi::AudioProvider> CreateAVCodecAudioProvider(agi::fs::path const &path,

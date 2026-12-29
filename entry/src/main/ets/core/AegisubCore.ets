@@ -312,6 +312,74 @@ export class AegisubCore {
   // Editing (each call records an undo step)
   // -------------------------------------------------------------------------
 
+  private updateFields(doc: NativeDocument, index: number, current: NativeLine, line: NativeLine): void {
+    const times = current.start !== line.start || current.end !== line.end;
+    const margins = current.marginL !== line.marginL || current.marginR !== line.marginR ||
+      current.marginV !== line.marginV;
+    if (current.text !== line.text) {
+      this.check(native.setLineText(doc, index, line.text));
+    }
+    if (times) {
+      this.check(native.setLineTimes(doc, index, line.start, line.end));
+    }
+    if (current.style !== line.style) {
+      this.check(native.setLineStyle(doc, index, line.style));
+    }
+    if (current.actor !== line.actor) {
+      this.check(native.setLineActor(doc, index, line.actor));
+    }
+    if (current.effect !== line.effect) {
+      this.check(native.setLineEffect(doc, index, line.effect));
+    }
+    if (current.layer !== line.layer) {
+      this.check(native.setLineLayer(doc, index, line.layer));
+    }
+    if (current.comment !== line.comment) {
+      this.check(native.setLineComment(doc, index, line.comment ? 1 : 0));
+    }
+    if (margins) {
+      this.check(native.setLineMargins(doc, index, line.marginL, line.marginR, line.marginV));
+    }
+  }
+
+  /** Publish one atomic ordered edit. Existing ids must stay in order; negative ids are new cues. */
+  commitBatch(next: NativeLine[], label: string): boolean {
+    const before = this.lines();
+    const kept = new Set<number>();
+    let cursor = 0;
+    let changed = before.length !== next.length;
+    for (const row of next) {
+      if (row.id < 0) { changed = true; continue; }
+      while (cursor < before.length && before[cursor].id !== row.id) { ++cursor; }
+      if (cursor === before.length) { throw new Error('字幕行已变化，请重新选择'); }
+      if (!Index_lineEquals(before[cursor], row)) { changed = true; }
+      kept.add(row.id);
+      ++cursor;
+    }
+    if (!changed) { return false; }
+    const doc = this.candidate();
+    const drop = before.filter((row: NativeLine) => !kept.has(row.id)).map((row: NativeLine) => row.id);
+    if (drop.length && native.removeLines(doc, drop) !== drop.length) {
+      throw new Error('删除行数不符，已取消整个操作');
+    }
+    cursor = 0;
+    for (let index = 0; index < next.length; ++index) {
+      const row = next[index];
+      if (row.id < 0) {
+        if (native.insertLine(doc, index) !== index) { throw new Error('无法插入拆分后的字幕'); }
+        const blank = native.lineAt(doc, index);
+        if (blank === null) { throw new Error('无法读取新增行'); }
+        this.updateFields(doc, index, blank, row);
+      } else {
+        while (before[cursor].id !== row.id) { ++cursor; }
+        this.updateFields(doc, index, before[cursor++], row);
+      }
+    }
+    this.publish(label, doc);
+    this.refreshAll = true;
+    return true;
+  }
+
   /** Commit the edited fields and optional trailing cue as one undoable operation. */
   commitLine(index: number, line: NativeLine, advance: boolean): number {
     const current = this.lineAt(index);
@@ -320,37 +388,11 @@ export class AegisubCore {
     }
     const target = advance ? index + 1 : index;
     const append = advance && target === this.lineCount();
-    const times = current.start !== line.start || current.end !== line.end;
-    const margins = current.marginL !== line.marginL || current.marginR !== line.marginR ||
-      current.marginV !== line.marginV;
     if (!append && Index_lineEquals(current, line)) {
       return target;
     }
     return this.mutateValue('编辑字幕', (doc: NativeDocument): number => {
-      if (current.text !== line.text) {
-        this.check(native.setLineText(doc, index, line.text));
-      }
-      if (times) {
-        this.check(native.setLineTimes(doc, index, line.start, line.end));
-      }
-      if (current.style !== line.style) {
-        this.check(native.setLineStyle(doc, index, line.style));
-      }
-      if (current.actor !== line.actor) {
-        this.check(native.setLineActor(doc, index, line.actor));
-      }
-      if (current.effect !== line.effect) {
-        this.check(native.setLineEffect(doc, index, line.effect));
-      }
-      if (current.layer !== line.layer) {
-        this.check(native.setLineLayer(doc, index, line.layer));
-      }
-      if (current.comment !== line.comment) {
-        this.check(native.setLineComment(doc, index, line.comment ? 1 : 0));
-      }
-      if (margins) {
-        this.check(native.setLineMargins(doc, index, line.marginL, line.marginR, line.marginV));
-      }
+      this.updateFields(doc, index, current, line);
       if (append) {
         if (native.insertLine(doc, target) !== target) {
           throw new AegisubError(-1, '追加字幕行失败');

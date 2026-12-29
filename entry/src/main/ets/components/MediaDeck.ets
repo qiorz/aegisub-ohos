@@ -4,7 +4,10 @@ import { fileIo } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { taskpool } from '@kit.ArkTS';
 import { KeyCode } from '@kit.InputKit';
-import { decodePeaks, checkedFrame, waveColumns } from './DeckTasks';
+import { common } from '@kit.AbilityKit';
+import { advanceWave, cancelWave, disposeWave, waveOverview, checkedFrame, MAX_WAVE_MS, startWave, waveColumns, WAVE_STEP_BUDGET_MS } from './DeckTasks';
+import { NativeWaveStep } from '../core/NativeTypes';
+import { WaveCache, waveCacheKey, waveSourceIdentity } from '../core/MediaFiles';
 
 const waves = new taskpool.SequenceRunner();
 const MINT = '#44D5BD';
@@ -58,8 +61,14 @@ export struct MediaDeck {
   private waveW: number = 0;
   private waveH: number = 0;
   private peaks: Float32Array = new Float32Array(0);
+  private overview: Float32Array = new Float32Array(0);
+  private overviewFilled: number = -1;
+  private peakFilled: number = 0;
   private waveBusy: boolean = false;
   private pendingWave: number = -1;
+  private waveJob: number = 0;
+  private wavePaintAt: number = 0;
+  private cacheDir: string = '';
   private left: number = 0;
   private span: number = 12000;
 
@@ -84,7 +93,14 @@ export struct MediaDeck {
     this.until = -1;
     this.target = -1;
     this.peaks = new Float32Array(0);
+    this.peakFilled = 0;
+    this.overview = new Float32Array(0);
+    this.overviewFilled = -1;
     this.pendingWave = -1;
+    const job = this.waveJob;
+    this.waveJob = 0;
+    this.wavePaintAt = 0;
+    if (job > 0) { cancelWave(job); }
     const player = this.player;
     const file = this.file;
     this.player = undefined;
@@ -207,28 +223,139 @@ export struct MediaDeck {
   private async envelope(id: number): Promise<void> {
     const columns = waveColumns(this.duration);
     if (!columns) {
-      this.status = '长片 · 仅时间轴';
+      this.status = this.duration > MAX_WAVE_MS ? '超过 3 小时 · 仅时间轴' : '长片 · 仅时间轴';
+      this.peaks = new Float32Array(0);
+      this.peakFilled = 0;
+      this.paint();
       return;
     }
-    this.status = '生成波形…';
     // A synchronous codec call cannot be preempted. Queue only the newest switch.
     if (this.waveBusy) { this.pendingWave = id; return; }
     this.waveBusy = true;
+    const source = this.source;
+    const duration = this.duration;
+    const total = columns;
+    // Capture the clear-epoch before any await: a manual clearWaveCache() during the
+    // decode must stop this result from being written back into the cache.
+    const writeEpoch = WaveCache.epoch;
+    let job = 0;
+    let cache: WaveCache | null = null;
+    let key = '';
     try {
-      const data = await waves.execute(new taskpool.Task(decodePeaks, this.source, this.duration, columns)) as Float32Array;
+      this.peaks = new Float32Array(0);
+      this.peakFilled = 0;
+      this.status = '生成波形…';
+      this.paint();
+      const cacheDir = this.cacheDirectory();
+      if (cacheDir) {
+        const identity = await waveSourceIdentity(source);
+        if (identity.size > 0 && identity.mtime > 0) {
+          key = waveCacheKey(source, duration, total, identity.size, identity.mtime);
+          const store = new WaveCache(cacheDir);
+          cache = store;
+          const cached = await store.read(key, duration, total);
+          if (id !== this.generation) { return; }
+          if (cached && cached.length === total * 2) {
+            this.peaks = cached;
+            this.peakFilled = total;
+            this.status = '音频波形';
+            this.paint();
+            return;
+          }
+        }
+      }
       if (id !== this.generation) { return; }
-      if (!data || data.length !== 2 * columns) { throw new Error('Invalid waveform'); }
-      this.peaks = data;
+      // Full-length destination with zeros: while decoding, paint() shows the
+      // finalised prefix in its real time position and an empty baseline after it.
+      const peaks = new Float32Array(total * 2);
+      this.peaks = peaks;
+      this.peakFilled = 0;
+      job = await waves.execute(new taskpool.Task(startWave, source, duration, total)) as number;
+      if (id !== this.generation) {
+        return; // finally releases the idle job on a worker.
+      }
+      if (!job || job <= 0) { throw new Error('Waveform start failed'); }
+      this.waveJob = job;
+      let filled = 0;
+      let percent = -1;
+      while (true) {
+        const step = await waves.execute(new taskpool.Task(advanceWave, job, WAVE_STEP_BUDGET_MS)) as NativeWaveStep;
+        if (id !== this.generation) {
+          return; // finally drains the old job, even if it finished between steps.
+        }
+        if (!step) { throw new Error('Invalid waveform step'); }
+        if (step.peaks && step.peaks.length) {
+          const count = step.peaks.length / 2;
+          if (!Number.isInteger(count) || filled + count > total) { throw new Error('Invalid waveform peaks'); }
+          peaks.set(step.peaks, filled * 2);
+          filled += count;
+          this.peakFilled = filled;
+          const next = Math.floor(filled * 100 / total);
+          const now = Date.now();
+          // A full-film overview scans every column; repainting on a 1 s cadence
+          // keeps progress visible without spending the UI thread on every 500 ms step.
+          if (next !== percent && (now - this.wavePaintAt >= 1000 || next >= 100)) {
+            percent = next;
+            this.wavePaintAt = now;
+            this.status = '生成波形 ' + percent + '%';
+            this.paint();
+          }
+        }
+        if (step.cancelled) {
+          job = 0;
+          this.waveJob = 0;
+          return;
+        }
+        if (step.done) {
+          // Native released the job on completion. A stream shorter than the claimed
+          // duration leaves the tail zeroed; that is still a usable waveform.
+          job = 0;
+          this.waveJob = 0;
+          break;
+        }
+      }
+      if (!filled) { throw new Error('Empty waveform'); }
+      this.peaks = peaks;
+      this.peakFilled = total;
       this.status = '音频波形';
       this.paint();
+      if (cache && key) {
+        // Fire and forget: a failed cache write (full disk, cleared cache) must not
+        // turn a decoded waveform into an error. The epoch check inside write() makes
+        // a clear during decode win over this late write.
+        cache.write(key, duration, total, peaks, writeEpoch).catch(() => {});
+      }
     } catch {
-      if (id === this.generation) { this.status = '无波形 · 仅时间轴'; }
+      if (id === this.generation) {
+        this.status = '无波形 · 仅时间轴';
+        this.peaks = new Float32Array(0);
+        this.peakFilled = 0;
+        this.paint();
+      }
     } finally {
+      if (job > 0) {
+        // Failure or an unexpected exit while the job still exists: request cancel.
+        cancelWave(job);
+        if (this.waveJob === job) { this.waveJob = 0; }
+        await disposeWave(job);
+      }
       this.waveBusy = false;
       const next = this.pendingWave;
       this.pendingWave = -1;
       if (this.active && next === this.generation) { this.envelope(next); }
     }
+  }
+
+  private cacheDirectory(): string {
+    if (this.cacheDir) { return this.cacheDir; }
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (context && context.cacheDir) { this.cacheDir = context.cacheDir; }
+    } catch {
+      // No UI context (unit fixture or detached component): waveform still works
+      // without a cache, it just decodes again next time.
+    }
+    return this.cacheDir;
   }
 
   // At most one seek/play/pause in flight. Newer input replaces outstanding intent.
@@ -431,15 +558,24 @@ export struct MediaDeck {
     if (n && this.duration > 0) {
       const count = Math.min(Math.ceil(w), 1600);
       const stepX = w / count;
-      const bins = n * this.span / this.duration / count;
-      const base = n * this.left / this.duration;
+      const visible = n * this.span / this.duration;
+      // A zoomed-out movie should not scan millions of samples on every playback tick.
+      const stride = visible > count * 64 ? 64 : 1;
+      if (stride > 1 && this.overviewFilled !== this.peakFilled) {
+        this.overview = waveOverview(this.peaks);
+        this.overviewFilled = this.peakFilled;
+      }
+      const source = stride > 1 ? this.overview : this.peaks;
+      const available = this.peakFilled > 0 ? Math.ceil(this.peakFilled / stride) : source.length / 2;
+      const bins = visible / stride / count;
+      const base = n * this.left / this.duration / stride;
       for (let i = 0; i < count; i++) {
         let low = 0;
         let high = 0;
-        const last = Math.min(n, Math.ceil(base + (i + 1) * bins));
+        const last = Math.min(available, Math.ceil(base + (i + 1) * bins));
         for (let j = Math.floor(base + i * bins); j < last; j++) {
-          low = Math.min(low, this.peaks[2 * j]);
-          high = Math.max(high, this.peaks[2 * j + 1]);
+          low = Math.min(low, source[2 * j]);
+          high = Math.max(high, source[2 * j + 1]);
         }
         const x = i * stepX;
         c.fillStyle = x >= a && x <= b ? MINT : '#699ABE';

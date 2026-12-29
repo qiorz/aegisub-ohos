@@ -38,19 +38,60 @@ export function plainDialogue(text: string): string {
   let drawing = false;
   let i = 0;
   while (i < text.length) {
-    const open = text.indexOf('{', i);
-    const close = open < 0 ? -1 : text.indexOf('}', open + 1);
-    if (!drawing) {
-      result += text.substring(i, close < 0 ? text.length : open);
+    const ch = text.charAt(i);
+    if (ch === '{') {
+      const close = text.indexOf('}', i + 1);
+      if (close < 0) {
+        // An unmatched brace is ordinary text, as it was before escaped braces were supported.
+        if (!drawing) { result += '{'; }
+        i++;
+        continue;
+      }
+      const switches = text.substring(i + 1, close).match(/\\p\d+/g);
+      if (switches !== null) {
+        drawing = Number(switches[switches.length - 1].substring(2)) !== 0;
+      }
+      i = close + 1;
+      continue;
     }
-    if (close < 0) { break; }
-    const switches = text.substring(open + 1, close).match(/\\p\d+/g);
-    if (switches !== null) {
-      drawing = Number(switches[switches.length - 1].substring(2)) !== 0;
+    if (ch === '\\') {
+      const next = i + 1 < text.length ? text.charAt(i + 1) : '';
+      if (next === '{') {
+        if (!drawing) { result += '{'; }
+        i += 2;
+        continue;
+      }
+      if (next === '}') {
+        if (!drawing) { result += '}'; }
+        i += 2;
+        continue;
+      }
+      if (next === 'N' || next === 'n') {
+        if (!drawing) { result += '\n'; }
+        i += 2;
+        continue;
+      }
+      if (next === 'h') {
+        if (!drawing) { result += ' '; }
+        i += 2;
+        continue;
+      }
+      if (next === '\u200B' && i + 2 < text.length) {
+        const after = text.charAt(i + 2);
+        if (after === 'N' || after === 'n' || after === 'h') {
+          if (!drawing) { result += '\\' + after; }
+          i += 3;
+          continue;
+        }
+      }
+      if (!drawing) { result += '\\'; }
+      i++;
+      continue;
     }
-    i = close + 1;
+    if (!drawing) { result += ch; }
+    i++;
   }
-  return result.replace(/\\[Nn]/g, '\n').replace(/\\h/g, ' ').replace(/\n{2,}/g, '\n').trim();
+  return result.replace(/\r/g, '').replace(/\n{2,}/g, '\n').trim();
 }
 
 function srtTime(ms: number): string {

@@ -14,6 +14,8 @@ import { SubtitleGrid, SubtitleRows } from '../components/SubtitleGrid';
 import { StyleEditor } from '../components/StyleEditor';
 import { AboutMuke } from '../components/AboutMuke';
 import { MediaDeck } from '../components/MediaDeck';
+import { EditTools } from '../components/EditTools';
+import { batchDeleteLines, mergeConsecutiveLines } from '../core/BatchEdit';
 
 const ACCENT: string = '#44D5BD';
 const MUTED: string = '#9CAFC7';
@@ -40,7 +42,7 @@ struct Index {
   private styleIndex: number = 0;
   private focusZone: string = 'grid';
   @State title: string = '未命名.ass';
-  @State message: string = '打开 ASS 开始校对，或在空稿直接输入。导入原稿受保护。';
+  @State message: string = '打开 ASS、SSA 或 SRT 开始校对，或在空稿直接输入。导入原稿受保护。';
   @State failed: boolean = false;
   @State busy: string = '';
   @State fileModified: boolean = false;
@@ -66,6 +68,11 @@ struct Index {
   @State finding: boolean = false;
   @State needle: string = '';
   @State replacement: string = '';
+  @State multi: boolean = false;
+  @State picked: number[] = [];
+  @State tool: string = '';
+  private anchor: number = -1;
+  private caret: number = -1;
 
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -80,6 +87,8 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.tool) { this.tool = ''; return true; }
+    if (this.multi && !this.busy) { this.finishSelection(); return true; }
     if (this.aboutVisible) { this.aboutVisible = false; return true; }
     if (this.busy) { return true; }
     if (this.editingStyle) { this.editingStyle = false; return true; }
@@ -177,6 +186,7 @@ struct Index {
   }
 
   private reload(index: number, locate: boolean = true): void {
+    this.finishSelection();
     this.rows.replace(this.core.lines());
     this.count = this.rows.items.length;
     this.title = this.session!.name;
@@ -192,6 +202,7 @@ struct Index {
   }
 
   private select(index: number, locate: boolean = true): void {
+    this.caret = -1;
     clearTimeout(this.previewTimer);
     this.current = Math.min(Math.max(0, index), this.count - 1);
     this.draft = new LineDraft(this.rows.items[this.current]);
@@ -237,7 +248,70 @@ struct Index {
     } catch (e) { this.error(e as Error); return false; }
   }
 
+  private finishSelection(): void {
+    this.multi = false;
+    this.picked = [];
+    this.anchor = -1;
+  }
+
+  private beginSelection(index: number): void {
+    if (index < 0 || !this.commit(false)) { return; }
+    this.finding = false;
+    this.multi = true;
+    this.picked = [index];
+    this.anchor = index;
+    this.focusZone = 'grid';
+    this.notice('点按增减选区 · 长按另一行连续选择 · Esc 退出');
+  }
+
+  private toggleRow(index: number, range: boolean = false): void {
+    if (index < 0 || index >= this.count) { return; }
+    if (!this.multi) {
+      this.beginSelection(range && this.current >= 0 ? this.current : index);
+      if (!range || !this.multi) { return; }
+    }
+    if (range && this.anchor >= 0) {
+      const merged = new Set<number>(this.picked);
+      for (let i = Math.min(index, this.anchor); i <= Math.max(index, this.anchor); ++i) { merged.add(i); }
+      this.picked = Array.from(merged).sort((a: number, b: number) => a - b);
+    } else {
+      this.picked = this.picked.includes(index) ? this.picked.filter((i: number) => i !== index) :
+        this.picked.concat([index]).sort((a: number, b: number) => a - b);
+      this.anchor = index;
+    }
+  }
+
+  private openTool(name: string): void {
+    const splitAt = this.caret < 0 ? -1 :
+      this.draft.text.slice(0, this.caret).replace(/\r\n|\n|\r/g, '\\N').length;
+    if (!this.count || !this.commit(false)) { return; }
+    if (name === '拆分字幕') { this.caret = splitAt; }
+    if (this.multi && !this.picked.length) { this.notice('请先选择字幕行', true); return; }
+    this.signal('stop');
+    this.tool = name;
+  }
+
+  private applyRows(next: NativeLine[], index: number, label: string): void {
+    if (!this.core.commitBatch(next, label)) { throw new Error('字幕没有变化'); }
+    this.tool = '';
+    this.reload(index);
+    this.notice(`${label} · Ctrl+Z 可整体撤销`);
+  }
+
+  private async batchAction(remove: boolean): Promise<void> {
+    if (!this.picked.length || this.busy) { return; }
+    const selection = this.picked.slice();
+    const label = remove ? `删除 ${selection.length} 行` : `合并 ${selection.length} 行`;
+    this.busy = label;
+    try {
+      const next = remove ? batchDeleteLines(this.rows.items, selection) : mergeConsecutiveLines(this.rows.items, selection);
+      const detail = remove ? '选中行将从当前文稿移除，不会改动原件。' : '以换行连接对白，使用第一行的样式、层、角色和边距。时间覆盖所选区间，合并后请核对特效。';
+      if (await this.confirm(label + '？', detail, label)) { this.applyRows(next, selection[0], label); }
+    } catch (e) { this.error(e as Error); } finally { this.busy = ''; }
+  }
+
   private pickRow(index: number): void {
+    if (this.multi) { this.toggleRow(index); return; }
     if (index < 0 || index >= this.count) { return; }
     if (this.commit(false)) { this.select(index); }
   }
@@ -259,7 +333,7 @@ struct Index {
 
   private async open(fresh: boolean = false): Promise<void> {
     if (this.busy) { return; }
-    this.busy = fresh ? '创建空稿' : '选择 ASS / SSA';
+    this.busy = fresh ? '创建空稿' : '选择 ASS / SSA / SRT';
     try {
       if ((this.pendingLine || this.fileModified) &&
         !await this.confirm('当前字幕还没保存', '继续会放弃本稿的编辑和恢复记录。取消可返回保存。', '放弃并继续')) { return; }
@@ -389,6 +463,7 @@ struct Index {
   }
 
   private mark(start: number, end: number): void {
+    if (this.multi || this.tool) { return; }
     if (this.current < 0) { return; }
     this.draft.start = stamp(start);
     this.draft.end = stamp(end);
@@ -440,6 +515,14 @@ struct Index {
   private keys(event: KeyEvent): boolean {
     if (event.type !== KeyType.Down || this.busy.length || this.editingStyle) { return false; }
     const key = event.keyCode;
+    if (this.tool) { return false; }
+    if (this.multi) {
+      if (key === KeyCode.KEYCODE_ESCAPE) { this.finishSelection(); return true; }
+      if (key === KeyCode.KEYCODE_A && event.getModifierKeyState && event.getModifierKeyState(['Ctrl'])) {
+        this.picked = this.rows.items.map((_: NativeLine, i: number) => i); return true;
+      }
+      return false;
+    }
     if (event.getModifierKeyState && event.getModifierKeyState(['Ctrl'])) {
       switch (key) {
         case KeyCode.KEYCODE_O: this.open(); return true;
@@ -483,31 +566,40 @@ struct Index {
   @Builder
   toolStrip() {
     Row({ space: 9 }) {
-      Image($r('app.media.app_icon')).width(30).height(30).borderRadius(7)
-        .accessibilityText('关于幕刻').onClick(() => { this.aboutVisible = true; })
-      if (!this.compact) {
-        Text('幕刻').fontSize(17).fontColor(TEXT).fontWeight(FontWeight.Bold).margin({ right: 5 })
-      }
-      Scroll() {
-        Row({ space: 6 }) {
-          this.action('打开 ASS', () => { this.open(); }, true)
-          this.action('新建', () => { this.open(true); })
-          this.action('示例', () => { this.example(); })
-          this.action('保存', () => { this.save(); })
-          this.action('另存为', () => { this.save(true); })
-          this.action('导出 SRT', () => { this.save(false, true); })
-          Divider().vertical(true).height(20).color('#435264').margin({ left: 3, right: 3 })
-          this.action('撤销', () => this.undo())
-          this.action('重做', () => this.undo(true))
-          this.action('查找替换', () => { this.finding = !this.finding; })
-          this.action('样式 / 字体', () => this.editStyle())
-          this.action('视频', () => { this.movie(); })
-          this.action('预览', () => { this.showDeck = !this.showDeck; })
-          if (this.debugChecks) { this.action('检查字幕', () => { this.verifyProject(); }) }
+      if (this.multi) {
+        Text('批量编辑').fontSize(16).fontColor(TEXT).fontWeight(FontWeight.Bold)
+        Text('点按选行，长按另一行连选').fontSize(13).fontColor(MUTED).layoutWeight(1)
+        this.action('完成', () => this.finishSelection())
+      } else {
+        Image($r('app.media.app_icon')).width(30).height(30).borderRadius(7)
+          .accessibilityText('关于幕刻').onClick(() => { this.aboutVisible = true; })
+        if (!this.compact) {
+          Text('幕刻').fontSize(17).fontColor(TEXT).fontWeight(FontWeight.Bold).margin({ right: 5 })
         }
+        Scroll() {
+          Row({ space: 6 }) {
+            this.action('打开字幕', () => { this.open(); }, true)
+            this.action('新建', () => { this.open(true); })
+            this.action('示例', () => { this.example(); })
+            this.action('保存', () => { this.save(); })
+            this.action('另存为', () => { this.save(true); })
+            this.action('导出 SRT', () => { this.save(false, true); })
+            Divider().vertical(true).height(20).color('#435264').margin({ left: 3, right: 3 })
+            this.action('撤销', () => this.undo())
+            this.action('重做', () => this.undo(true))
+            this.action('多选', () => this.beginSelection(this.current))
+            this.action('时间平移', () => this.openTool('平移时间'))
+            this.action('质检', () => this.openTool('字幕质检'))
+            this.action('查找替换', () => { this.finding = !this.finding; })
+            this.action('样式 / 字体', () => this.editStyle())
+            this.action('视频', () => { this.movie(); })
+            this.action('预览', () => { this.showDeck = !this.showDeck; })
+            if (this.debugChecks) { this.action('调试检查', () => { this.verifyProject(); }) }
+          }
+        }
+        .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).layoutWeight(1).align(Alignment.Start)
+        this.action('关于', () => { this.aboutVisible = true; })
       }
-      .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).layoutWeight(1).align(Alignment.Start)
-      this.action('关于', () => { this.aboutVisible = true; })
     }
     .width('100%').height(50).padding({ left: 12, right: 12 }).backgroundColor(PANEL)
   }
@@ -557,6 +649,7 @@ struct Index {
         this.action('对白', () => {
           this.draft.comment = !this.draft.comment; this.draftChanged();
         })
+        this.action('拆分', () => this.openTool('拆分字幕'))
         this.action('插入行', () => this.insert())
         this.action('删除行', () => this.remove())
       }
@@ -574,6 +667,7 @@ struct Index {
             .id('dialogue').layoutWeight(1).height(61).fontSize(16).fontColor(TEXT).placeholderColor('#8194AB')
             .backgroundColor(INK).borderRadius(6).padding(9).caretColor(ACCENT).enterKeyType(EnterKeyType.Next)
             .onFocus(() => { this.focusZone = 'text'; })
+            .onTextSelectionChange((start: number, end: number) => { this.caret = end; })
             .onChange((text: string) => { this.draft.text = text; this.draftChanged(); })
             .onSubmit((key: EnterKeyType, event: SubmitEvent) => {
               event.keepEditableState();
@@ -607,6 +701,22 @@ struct Index {
     .width('100%').padding(8).backgroundColor(PANEL)
   }
 
+  @Builder
+  selectionBar() {
+    Scroll() {
+      Row({ space: 8 }) {
+        Text(`已选 ${this.picked.length} / ${this.count}`).fontColor(ACCENT).fontSize(14)
+        this.action('全选', () => { this.picked = this.rows.items.map((_: NativeLine, i: number) => i); })
+        this.action('清空选择', () => { this.picked = []; this.anchor = -1; })
+        this.action('平移时间', () => this.openTool('平移时间'), true)
+        this.action('更换样式', () => this.openTool('更换样式'))
+        this.action('合并', () => { this.batchAction(false); })
+        this.action('批量删除', () => { this.batchAction(true); })
+        this.action('退出多选', () => this.finishSelection())
+      }.padding(10)
+    }.width('100%').scrollable(ScrollDirection.Horizontal).align(Alignment.Start).backgroundColor(PANEL)
+  }
+
   build() {
     Stack() {
       Column() {
@@ -616,16 +726,18 @@ struct Index {
           MediaDeck({
             source: this.video, script: this.preview, command: this.command,
             startMs: Math.max(0, milliseconds(this.draft.start)), endMs: Math.max(0, milliseconds(this.draft.end)),
-            onCommit: () => { this.commit(true); },
+            onCommit: () => { if (!this.multi && !this.tool) { this.commit(true); } },
             onMark: (start: number, end: number) => this.mark(start, end),
             onPosition: (ms: number) => { this.clock = ms; },
             onMessage: (s: string) => this.notice(s)
           })
           .width('100%').height(this.deckHeight)
         }
-        this.editor()
+        if (this.multi) { this.selectionBar() } else { this.editor() }
         if (this.finding) { this.searchBar() }
         SubtitleGrid({ rows: this.rows, scroller: this.scroller, active: this.current, compact: this.compact,
+          multi: this.multi, picked: this.picked, onRange: (index: number) => this.toggleRow(index, true),
+          onHold: (index: number) => this.multi ? this.toggleRow(index, true) : this.beginSelection(index),
           onPick: (index: number) => this.pickRow(index), onEnter: () => this.focusText(),
           onFocusGrid: () => { this.focusZone = 'grid'; }
         }).width('100%').layoutWeight(1)
@@ -638,11 +750,23 @@ struct Index {
         }
         .height(27).padding({ left: 14, right: 14 }).backgroundColor('#172334').width('100%')
       }
-      .width('100%').height('100%').enabled(!this.aboutVisible && !this.editingStyle && !this.busy)
+      .width('100%').height('100%').enabled(!this.aboutVisible && !this.editingStyle && !this.busy && !this.tool)
       .onKeyEvent((event: KeyEvent) => this.keys(event))
+      if (this.tool) {
+        Column().width('100%').height('100%').backgroundColor('#AD050D15').onClick(() => { this.tool = ''; })
+        EditTools({ mode: this.tool, data: this.rows.items, current: this.current, selection: this.picked.slice(),
+          styles: this.styles, clock: this.clock, caret: this.caret,
+          close: () => { this.tool = ''; },
+          locate: (index: number) => { this.tool = ''; this.select(index); },
+          apply: (next: NativeLine[], index: number, label: string) => this.applyRows(next, index, label)
+        })
+      }
       if (this.aboutVisible) {
         Column().width('100%').height('100%').backgroundColor('#A5050D15').onClick(() => { this.aboutVisible = false; })
         AboutMuke({ onClose: () => { this.aboutVisible = false; },
+          onClearWave: async () => {
+            await MediaFiles.clearWaveCache(this.getUIContext().getHostContext() as common.UIAbilityContext);
+          },
           onForget: async () => { await this.media!.forgetLinks(); } })
       }
       if (this.editingStyle) {
