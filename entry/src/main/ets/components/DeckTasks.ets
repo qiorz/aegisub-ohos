@@ -1,7 +1,7 @@
 import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { taskpool } from '@kit.ArkTS';
 import nativeAegisub from 'libaegisub_ohos.so';
-import { AegisubNative, NativeWaveStep } from '../core/NativeTypes';
+import { AegisubNative, NativeKeyStep, NativeWaveStep } from '../core/NativeTypes';
 
 // Keep in sync with provider_avcodec.h.  Three hours plus one minute of container
 // padding; the peak envelope stays bounded at 2,172,000 columns (about 17.4 MB).
@@ -31,11 +31,25 @@ export function decodePeaks(path: string, duration: number, columns: number): Fl
 // this worker call and duplicated by the native job, so no handle crosses runtimes.
 
 @Concurrent
-export function startWave(path: string, duration: number, columns: number): number {
+export function startWave(path: string, duration: number, columns: number, audioTrack: number = -1, spectrum: boolean = false): number {
   const api = nativeAegisub as AegisubNative;
   const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
-  try { return api.waveStart(file.fd, duration, columns); }
+  try { return api.waveStart(file.fd, duration, columns, audioTrack, spectrum); }
   finally { fileIo.closeSync(file); }
+}
+
+@Concurrent
+export function indexKeys(path: string, track: number, job: number): NativeKeyStep {
+  const api = nativeAegisub as AegisubNative;
+  if (job > 0) { return api.keyStep(job, -1, track); }
+  const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+  try { return api.keyStep(0, file.fd, track); }
+  finally { fileIo.closeSync(file); }
+}
+
+@Concurrent
+export function releaseKeys(job: number): void {
+  (nativeAegisub as AegisubNative).keyRelease(job);
 }
 
 @Concurrent

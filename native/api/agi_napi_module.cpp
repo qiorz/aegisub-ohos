@@ -1644,25 +1644,73 @@ napi_value js_decode_peaks(napi_env env, napi_callback_info info) {
 	return nullptr;
 }
 
-/// waveStart(fd, duration, columns): start an incremental waveform job.
+napi_value js_key_step(napi_env env, napi_callback_info info) {
+	size_t argc = 3;
+	napi_value argv[3] = {};
+	napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+	int id = argc == 3 ? get_int32(env, argv[0], -1) : -1;
+	const int fd = argc == 3 ? get_int32(env, argv[1], -1) : -1;
+	const int track = argc == 3 ? get_int32(env, argv[2], -1) : -1;
+	if (id < 0 || id != get_double(env, argv[0], -1) || track < 0 || track != get_double(env, argv[2], -1) ||
+	    (!id && (fd < 0 || fd != get_double(env, argv[1], -1)))) {
+		napi_throw_range_error(env, nullptr, "Invalid video index job");
+		return nullptr;
+	}
+	try {
+		if (!id) id = MediaKeyStart(fd, track);
+		std::vector<int32_t> times;
+		bool done = false;
+		napi_value out = nullptr, buffer = nullptr, array = nullptr;
+		void *data = nullptr;
+		if (id && MediaKeyStep(id, times, done) && napi_create_object(env, &out) == napi_ok &&
+		    napi_create_arraybuffer(env, (times.empty() ? 1 : times.size()) * sizeof(int32_t), &data, &buffer) == napi_ok &&
+		    data && napi_create_typedarray(env, napi_int32_array, times.size(), buffer, 0, &array) == napi_ok) {
+			if (!times.empty()) std::memcpy(data, times.data(), times.size() * sizeof(int32_t));
+			if (done) MediaKeyRelease(id);
+			set_int32(env, out, "job", done ? 0 : id);
+			set(env, out, "times", array);
+			return out;
+		}
+	} catch (...) {}
+	if (id) MediaKeyRelease(id);
+	napi_throw_error(env, nullptr, "Cannot read video sync samples");
+	return nullptr;
+}
+
+napi_value js_key_release(napi_env env, napi_callback_info info) {
+	size_t argc = 1;
+	napi_value arg = nullptr;
+	napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+	if (argc) MediaKeyRelease(get_int32(env, arg, -1));
+	return make_bool(env, true);
+}
+
+/// waveStart(fd, duration, columns[, audioTrack, spectrum]): start an incremental waveform job.
 ///
 /// The descriptor is duplicated inside the native job, so the caller closes its own
 /// copy immediately.  Only the integer job id crosses into the worker result; no
 /// native handle is ever wrapped in a JS object or shared between runtimes.
 napi_value js_wave_start(napi_env env, napi_callback_info info) {
-	size_t argc = 3;
-	napi_value argv[3] = {};
+	size_t argc = 5;
+	napi_value argv[5] = {};
 	napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-	const int fd = argc == 3 ? get_int32(env, argv[0], -1) : -1;
-	const int duration = argc == 3 ? get_int32(env, argv[1]) : 0;
-	const int columns = argc == 3 ? get_int32(env, argv[2]) : 0;
+	const int fd = argc >= 3 ? get_int32(env, argv[0], -1) : -1;
+	const int duration = argc >= 3 ? get_int32(env, argv[1]) : 0;
+	const int columns = argc >= 3 ? get_int32(env, argv[2]) : 0;
+	const int track = argc >= 4 ? get_int32(env, argv[3], -2) : -1;
+	if (track < -1 || (argc >= 4 && track != get_double(env, argv[3], -2))) {
+		napi_throw_range_error(env, nullptr, "Invalid audio track");
+		return nullptr;
+	}
 	if (fd < 0 || !ValidWaveRequest(duration, columns) || fd != get_double(env, argv[0], -1) ||
 	    duration != get_double(env, argv[1]) || columns != get_double(env, argv[2])) {
 		napi_throw_range_error(env, nullptr, "Invalid waveform request");
 		return nullptr;
 	}
 	std::string error;
-	const int32_t id = WaveJobStart(fd, duration, columns, &error);
+	int32_t id = 0;
+	try { id = WaveJobStart(fd, duration, columns, &error, track, argc >= 5 && get_bool(env, argv[4])); }
+	catch (...) { error = "Cannot start decoder"; }
 	if (id <= 0) {
 		napi_throw_error(env, nullptr, (std::string("waveStart: ") + error).c_str());
 		return nullptr;
@@ -1718,6 +1766,18 @@ napi_value js_wave_step(napi_env env, napi_callback_info info) {
 	set_bool(env, out, "cancelled", result.cancelled);
 	set_int32(env, out, "columns", result.to_column);
 	set(env, out, "peaks", peaks);
+	if (!result.spectrum.empty()) {
+		napi_value bytes = nullptr, array = nullptr;
+		const size_t size = result.spectrum.size();
+		if (napi_create_arraybuffer(env, size, &data, &bytes) != napi_ok || !data ||
+		    napi_create_typedarray(env, napi_uint8_array, size, bytes, 0, &array) != napi_ok) {
+			WaveJobRelease(job);
+			napi_throw_error(env, nullptr, "Cannot allocate spectrum");
+			return nullptr;
+		}
+		std::memcpy(data, result.spectrum.data(), size);
+		set(env, out, "spectrum", array);
+	}
 	// A finished job carries a multi-megabyte peak buffer; release it before the
 	// worker returns so an idle finished job retains no memory.
 	if (result.done || result.cancelled)
@@ -3694,6 +3754,8 @@ napi_value Init(napi_env env, napi_value exports) {
 		{"decodePeaks", nullptr, js_decode_peaks, nullptr, nullptr, nullptr, napi_default, nullptr},
 		// Incremental long-video waveform jobs.  The decoder state stays in native
 		// process memory keyed by a small integer; only peaks cross between runtimes.
+		{"keyStep", nullptr, js_key_step, nullptr, nullptr, nullptr, napi_default, nullptr},
+		{"keyRelease", nullptr, js_key_release, nullptr, nullptr, nullptr, napi_default, nullptr},
 		{"waveStart", nullptr, js_wave_start, nullptr, nullptr, nullptr, napi_default, nullptr},
 		{"waveStep", nullptr, js_wave_step, nullptr, nullptr, nullptr, napi_default, nullptr},
 		{"waveCancel", nullptr, js_wave_cancel, nullptr, nullptr, nullptr, napi_default, nullptr},

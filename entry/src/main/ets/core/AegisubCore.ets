@@ -558,6 +558,15 @@ export class AegisubCore {
     this.mutate('edit style', (doc: NativeDocument): NativeStatus => native.updateStyle(doc, index, style));
   }
 
+  /** Publish the complete new style in one undo step. A failed update never leaves a placeholder. */
+  createStyle(style: NativeStyle): void {
+    this.mutate('create style', (doc: NativeDocument): NativeStatus => {
+      const index = native.addStyle(doc, style.name, -1);
+      if (index < 0) { throw new AegisubError(-1, native.lastError() || '无法添加样式'); }
+      return native.updateStyle(doc, index, style);
+    });
+  }
+
   /** Remove a style; returns how many lines fell back to another style. */
   removeStyle(index: number): number {
     return this.mutateValue('remove style', (doc: NativeDocument): number => native.removeStyle(doc, index));

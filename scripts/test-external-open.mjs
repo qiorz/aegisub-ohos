@@ -4,19 +4,20 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 const read = p => readFileSync(new URL('../entry/src/main/' + p, import.meta.url), 'utf8');
-const source = ['core/ExternalOpen', 'core/SrtImport', 'core/DocumentStore', 'entryability/EntryAbility']
+const source = ['core/ExternalOpen', 'core/SrtImport', 'core/DocumentStore', 'core/PrivacyGate', 'entryability/EntryAbility']
   .map(p => read('ets/' + p + '.ets').replace(/^import .*;$/gm, '')).join('\n');
 const shim = [
   'const wantConstant = { Flags: {FLAG_AUTH_READ_URI_PERMISSION: 1} };',
   'class UIAbility { context = {applicationInfo:{},eventHub:{on(){},off(){}}}; }',
   'class LocalStorage { setOrCreate(){} set(){} }',
-  'export const consent = { allowed:false }; const mayStart = () => consent.allowed;',
-  'class PrivacyGate { constructor(check, open){this.refresh = () => {if(check()){this.stop();open();}}} stop(){this.refresh=()=>{}} }',
+  'export const consent = { allowed:false }; const commonEventManager = {};',
+  'const privacyManager = { AppPrivacyType:{PRIVACY_AGREEMENT:1}, AppPrivacyResultType:{FULL_MODE_AGREED:1},',
+  '  getAppPrivacyResult: () => consent.allowed ? [{type:1,result:1}] : [] };',
   'const MediaFiles = { sweep(){} }, hilog = { info(){}, warn(){} }, AegisubCore = { instance(){return {};} };',
   'export const fileIo = { OpenMode:{READ_ONLY:1} }, util = {generateRandomUUID:()=>42};'
 ].join('\n');
 const {default: EntryAbility, ExternalOpen: queue, externalSubtitleName: name, DocumentStore, fileIo, consent} =
-  await import('data:text/javascript;base64,' + Buffer.from(shim + '\n' + stripTypeScriptTypes(source)).toString('base64'));
+  await import('data:text/javascript;base64,' + Buffer.from(shim + '\n' + stripTypeScriptTypes(source, { mode: 'transform' })).toString('base64'));
 const base = 'file://docs/storage/Users/currentUser/Download/';
 const a = base + '%E5%AD%97%20A.ASS', b = base + 'b.ssa', c = base + 'c.srt';
 const want = uri => ({action:'ohos.want.action.viewData', uri, flags:1});

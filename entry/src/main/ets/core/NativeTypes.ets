@@ -264,10 +264,16 @@ export interface NativeWaveform {
  * `cancelled` is true when waveCancel was observed.
  */
 export interface NativeWaveStep {
+  spectrum?: Uint8Array;
   done: boolean;
   cancelled: boolean;
   columns: number;
   peaks: Float32Array;
+}
+
+export interface NativeKeyStep {
+  job: number;
+  times: Int32Array;
 }
 
 /** A transport control's polled state. */
@@ -818,7 +824,9 @@ export interface AegisubNative {  /** Core version, e.g. "3.5.0-ohos.1". */
    * and columns must satisfy the same limits as waveColumns() (max 3h + 1 min, every
    * column at most 5 ms).  Throws when the media has no decodable audio track.
    */
-  waveStart(fd: number, duration: number, columns: number): number;
+  waveStart(fd: number, duration: number, columns: number, audioTrack?: number, spectrum?: boolean): number;
+  keyStep(job: number, fd: number, track: number): NativeKeyStep;
+  keyRelease(job: number): boolean;
   /**
    * Advance the job for at most `budgetMs` (50..2000).  Returns only newly finalised
    * peaks; finished/cancelled jobs release their native peak buffer before returning.

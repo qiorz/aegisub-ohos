@@ -14,7 +14,7 @@ import { AegisubCore } from '../core/AegisubCore';
 import { runWorkbenchProbe, runLongWaveProbe } from '../core/WorkbenchProbe';
 import { MediaFiles } from '../core/MediaFiles';
 import { PortSettings } from '../core/PortSettings';
-import { mayStart, PrivacyGate } from '../core/PrivacyGate';
+import { mayStart, PrivacyGate, PrivacyState } from '../core/PrivacyGate';
 import { ExternalOpen } from '../core/ExternalOpen';
 
 const DOMAIN = 0xA361;
@@ -22,16 +22,19 @@ const TAG = 'Muke';
 
 export default class EntryAbility extends UIAbility {
   private storage: LocalStorage = new LocalStorage();
-  private gate: PrivacyGate = new PrivacyGate(() => mayStart(this.context), () => this.prepare());
+  private gate: PrivacyGate = new PrivacyGate(() => this.context, () => this.prepare(),
+    (state: PrivacyState) => { this.storage.set('privacyState', state); });
   private started: boolean = false;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     this.storage.setOrCreate('workbenchReady', false);
+    this.storage.setOrCreate('privacyState', PrivacyState.Checking);
     ExternalOpen.receive(want);
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch { hilog.warn(DOMAIN, TAG, 'Unable to apply system color mode'); }
     this.context.eventHub.on('muke.retryPrivacy', () => this.gate.refresh());
+    this.context.eventHub.on('muke.requestConsent', () => { this.gate.requestConsent(); });
   }
 
   private prepare(): void {
@@ -77,7 +80,11 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
-    this.gate.refresh();
+    this.gate.foreground();
+  }
+
+  onBackground(): void {
+    this.gate.background();
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -94,7 +101,6 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    this.gate.refresh();
     windowStage.loadContent('pages/Index', this.storage, (err) => {
       if (err.code) {
         hilog.error(DOMAIN, TAG, 'failed to load the content: %{public}s', JSON.stringify(err));
@@ -108,6 +114,7 @@ export default class EntryAbility extends UIAbility {
     this.gate.stop();
     ExternalOpen.reset();
     this.context.eventHub.off('muke.retryPrivacy');
+    this.context.eventHub.off('muke.requestConsent');
     if (this.started) { MediaFiles.sweep(this.context); }
     hilog.info(DOMAIN, TAG, 'ability destroyed');
   }

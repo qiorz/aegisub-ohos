@@ -56,6 +56,8 @@ bool DecodeAVCodecPeaks(int, int, int, float *) { return false; }
 
 #else // AGI_HAVE_MEDIA_STACK
 
+#include "media_spectrum.h"
+
 #include <libaegisub/audio/provider.h>
 #include <libaegisub/exception.h>
 #include <libaegisub/fs.h>
@@ -195,13 +197,13 @@ protected:
 	}
 };
 
-/// Find the first audio track, returning its index and format.
+/// Find the requested audio track (legacy callers default to the first).
 ///
 /// OH_MD_KEY_TRACK_TYPE is an int32 (OH_MediaType), NOT a string, while the codec is
 /// named by OH_MD_KEY_CODEC_MIME (char*).  Getting that pair backwards is the most
 /// common mistake with this API, and it fails by finding no track at all.
 bool find_audio_track(OH_AVSource *source, uint32_t *out_index, std::string *out_mime,
-                      int32_t *out_rate, int32_t *out_channels) {
+                      int32_t *out_rate, int32_t *out_channels, int requested = -1) {
 	FormatGuard source_format;
 	source_format.p = OH_AVSource_GetSourceFormat(source);
 	if (!source_format.p)
@@ -212,6 +214,7 @@ bool find_audio_track(OH_AVSource *source, uint32_t *out_index, std::string *out
 		return false;
 
 	for (int32_t i = 0; i < track_count; ++i) {
+		if (requested >= 0 && i != requested) continue;
 		FormatGuard track_format;
 		track_format.p = OH_AVSource_GetTrackFormat(source, static_cast<uint32_t>(i));
 		if (!track_format.p)
@@ -403,6 +406,8 @@ struct StreamingPeaks {
 	float *values;
 	int column = 0;
 	int64_t frames = 0;
+	MediaSpectrum *spectrum = nullptr;
+	int64_t delay_us = 0;
 
 	// Request S16LE, but honor other interleaved formats a codec reports.
 	static int sample16(DecodedAudio const &pcm, const uint8_t *p) {
@@ -423,9 +428,19 @@ struct StreamingPeaks {
 		    pcm.bytes_per_sample < 1 || pcm.bytes_per_sample > 4) return false;
 		const int frame_bytes = pcm.bytes_per_sample * pcm.channels;
 		if (size < 0 || size % frame_bytes || (pcm.is_float && pcm.bytes_per_sample != 4)) return false;
+		// Align alternate tracks starting later than the video to the player timeline.
+		// Wait for the first real output layout before converting to sample frames.
+		if (!frames && delay_us > 0 && delay_us < int64_t(duration_ms) * 1000) {
+			frames = delay_us * pcm.sample_rate / 1000000;
+			column = static_cast<int>(delay_us * columns / (int64_t(duration_ms) * 1000));
+			if (spectrum) spectrum->startAt(frames, pcm.sample_rate);
+			delay_us = 0;
+		}
 		const int64_t end = frames + size / frame_bytes;
 		const int64_t numerator = int64_t(duration_ms) * pcm.sample_rate;
 		const int64_t denominator = int64_t(columns) * 1000;
+		// Fractional column boundaries duplicate samples for peaks; FFT consumes each once.
+		int64_t next_sample = frames;
 		// Split numerator = q * denominator + r before multiplying by the column.
 		// A three-hour film at 768 kHz has column * numerator > 2^63, which would
 		// overflow the direct formula; the decomposed form stays well inside int64_t
@@ -446,6 +461,10 @@ struct StreamingPeaks {
 				for (int c = 0; c < pcm.channels; ++c)
 					sum += sample16(pcm, frame + pcm.bytes_per_sample * c);
 				const float mono = (sum / pcm.channels) / 32768.0f;
+				if (spectrum && i >= next_sample) {
+					spectrum->push(mono, pcm.sample_rate);
+					next_sample = i + 1;
+				}
 				low = std::min(low, mono);
 				high = std::max(high, mono);
 			}
@@ -960,6 +979,8 @@ struct WaveJob {
 	uint32_t track = 0;
 	std::vector<float> values;
 	StreamingPeaks peaks;
+	std::unique_ptr<MediaSpectrum> spectrum;
+	int requested_track = -1;
 	FdGuard fd;
 	SourceGuard source;
 	DemuxerGuard demuxer;
@@ -1055,7 +1076,7 @@ bool wave_job_open(WaveJob &job, int source_fd, int duration_ms, int columns, st
 	std::string mime;
 	int32_t rate = 0;
 	int32_t channels = 0;
-	if (!find_audio_track(job.source.p, &job.track, &mime, &rate, &channels)) {
+	if (!find_audio_track(job.source.p, &job.track, &mime, &rate, &channels, job.requested_track)) {
 		*error = "the media has no audio track";
 		return false;
 	}
@@ -1069,6 +1090,14 @@ bool wave_job_open(WaveJob &job, int source_fd, int duration_ms, int columns, st
 
 	FormatGuard format;
 	format.p = OH_AVSource_GetTrackFormat(job.source.p, job.track);
+	FormatGuard container;
+	container.p = OH_AVSource_GetSourceFormat(job.source.p);
+	int64_t origin = 0, start = 0;
+	if (container.p && format.p && OH_AVFormat_GetLongValue(container.p, OH_MD_KEY_START_TIME, &origin) &&
+	    OH_AVFormat_GetLongValue(format.p, OH_MD_KEY_TRACK_START_TIME, &start) && start > origin) {
+		const uint64_t delay = static_cast<uint64_t>(start) - static_cast<uint64_t>(origin);
+		if (delay < uint64_t(duration_ms) * 1000) job.peaks.delay_us = static_cast<int64_t>(delay);
+	}
 	if (!format.p || !OH_AVFormat_SetIntValue(format.p, OH_MD_KEY_ENABLE_SYNC_MODE, 1) ||
 	    !OH_AVFormat_SetIntValue(format.p, OH_MD_KEY_AUDIO_SAMPLE_FORMAT, SAMPLE_S16LE)) {
 		*error = "the track did not accept synchronous waveform decoding";
@@ -1230,12 +1259,16 @@ bool wave_job_advance(WaveJob &job, int budget_ms, WaveJobStepResult *result, st
 	result->to_column = job.peaks.column;
 	job.taken = job.peaks.column;
 	result->done = job.output_done || result->cancelled;
+	if (job.spectrum && !result->cancelled) {
+		if (job.output_done) job.spectrum->finish(job.pcm.sample_rate);
+		result->spectrum.swap(job.spectrum->bytes);
+	}
 	return true;
 }
 
 } // namespace
 
-int32_t WaveJobStart(int fd, int duration_ms, int columns, std::string *error) {
+int32_t WaveJobStart(int fd, int duration_ms, int columns, std::string *error, int audio_track, bool spectrum) {
 	if (error)
 		error->clear();
 	if (fd < 0 || !ValidWaveRequest(duration_ms, columns)) {
@@ -1252,6 +1285,11 @@ int32_t WaveJobStart(int fd, int duration_ms, int columns, std::string *error) {
 		}
 	}
 	std::unique_ptr<WaveJob> job(new WaveJob());
+	job->requested_track = audio_track;
+	if (spectrum) {
+		job->spectrum = std::make_unique<MediaSpectrum>();
+		job->peaks.spectrum = job->spectrum.get();
+	}
 	std::string open_error;
 	if (!wave_job_open(*job, fd, duration_ms, columns, &open_error)) {
 		if (error)
@@ -1267,8 +1305,7 @@ int32_t WaveJobStart(int fd, int duration_ms, int columns, std::string *error) {
 		return 0;
 	}
 	previous = std::move(g_wave_job);
-	if (++g_wave_next_id <= 0)
-		g_wave_next_id = 1;
+	g_wave_next_id = g_wave_next_id == INT32_MAX ? 1 : g_wave_next_id + 1;
 	job->id = g_wave_next_id;
 	g_wave_job = std::move(job);
 	return g_wave_job->id;
@@ -1318,12 +1355,12 @@ bool WaveJobCopy(int32_t job_id, int from_column, int to_column, float *out) {
 	{
 		std::lock_guard<std::mutex> lock(g_wave_lifecycle);
 		job = g_wave_job;
+		// Only finalized columns are immutable. Check the boundary under the
+		// lifecycle lock, never concurrently with a decoder advancing it.
+		if (!job || job->id != job_id || job->running.load() || from_column < 0 ||
+		    to_column < from_column || to_column > job->columns || to_column > job->peaks.column)
+			return false;
 	}
-	if (!job || job->id != job_id)
-		return false;
-	if (from_column < 0 || to_column < from_column || to_column > job->columns ||
-	    to_column > job->peaks.column)
-		return false;
 	const size_t count = static_cast<size_t>(to_column - from_column) * 2;
 	if (count)
 		std::memcpy(out, job->values.data() + static_cast<size_t>(from_column) * 2,
@@ -1382,6 +1419,73 @@ std::unique_ptr<agi::AudioProvider> CreateAVCodecAudioProvider(agi::fs::path con
 	auto decoded = decode_file(path.string().c_str(), out_tracks, nullptr);
 	if (!decoded) return nullptr;
 	return std::make_unique<DecodedPCMProvider>(std::move(decoded));
+}
+
+namespace {
+// Separate from the audio decoder: even a silent video has sync samples.
+// Only worker threads touch this lock; do not block the UI during demux.
+struct KeyScanner {
+	FdGuard fd;
+	SourceGuard source;
+	DemuxerGuard demuxer;
+	std::unique_ptr<OH_AVBuffer, decltype(&OH_AVBuffer_Destroy)> buffer{nullptr, OH_AVBuffer_Destroy};
+	int track = 0;
+	int64_t samples = 0;
+};
+std::mutex key_mutex;
+std::unique_ptr<KeyScanner> scanner;
+int32_t key_id = 0;
+}
+
+int32_t MediaKeyStart(int fd, int track) {
+	std::lock_guard<std::mutex> lock(key_mutex);
+	if (fd < 0 || track < 0) return 0;
+	auto job = std::make_unique<KeyScanner>();
+	job->track = track;
+	job->fd.fd = dup(fd);
+	struct stat st = {};
+	if (job->fd.fd < 0 || fstat(job->fd.fd, &st) || st.st_size <= 0) return 0;
+	job->source.p = OH_AVSource_CreateWithFD(job->fd.fd, 0, st.st_size);
+	if (!job->source.p) return 0;
+	FormatGuard format;
+	format.p = OH_AVSource_GetTrackFormat(job->source.p, track);
+	int32_t type = -1;
+	if (!format.p || !OH_AVFormat_GetIntValue(format.p, OH_MD_KEY_TRACK_TYPE, &type) || type != MEDIA_TYPE_VID)
+		return 0;
+	job->demuxer.p = OH_AVDemuxer_CreateWithSource(job->source.p);
+	if (!job->demuxer.p || OH_AVDemuxer_SelectTrackByID(job->demuxer.p, track) != AV_ERR_OK) return 0;
+	job->buffer.reset(OH_AVBuffer_Create(8 * 1024 * 1024));
+	if (!job->buffer) return 0;
+	scanner = std::move(job);
+	key_id = key_id == INT32_MAX ? 1 : key_id + 1;
+	return key_id;
+}
+
+bool MediaKeyStep(int32_t id, std::vector<int32_t> &times, bool &done) {
+	std::lock_guard<std::mutex> lock(key_mutex);
+	if (!scanner || key_id != id) return false;
+	auto &job = *scanner;
+	using Clock = std::chrono::steady_clock;
+	const auto until = Clock::now() + std::chrono::milliseconds(250);
+	do {
+		if (++job.samples > 8000000) return false;
+		auto rc = OH_AVDemuxer_ReadSampleBuffer(job.demuxer.p, job.track, job.buffer.get());
+		// Some demuxers report AV_ERR_UNKNOWN instead of a final EOS buffer.
+		// Keep the verified prefix rather than discarding it at end of file.
+		if (rc == AV_ERR_UNKNOWN && job.samples > 1) { done = true; break; }
+		OH_AVCodecBufferAttr attr{};
+		if (rc != AV_ERR_OK || OH_AVBuffer_GetBufferAttr(job.buffer.get(), &attr) != AV_ERR_OK) return false;
+		if (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) { done = true; break; }
+		if ((attr.flags & AVCODEC_BUFFER_FLAGS_SYNC_FRAME) && attr.size > 0 &&
+		    attr.pts >= 0 && attr.pts < int64_t(INT32_MAX) * 1000)
+			times.push_back(static_cast<int32_t>((attr.pts + 500) / 1000));
+	} while (times.size() < 8192 && Clock::now() < until);
+	return true;
+}
+
+void MediaKeyRelease(int32_t id) {
+	std::lock_guard<std::mutex> lock(key_mutex);
+	if (key_id == id) scanner.reset();
 }
 
 #endif // AGI_HAVE_MEDIA_STACK

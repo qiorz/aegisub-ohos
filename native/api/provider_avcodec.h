@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 /// Decode `path` using the platform media stack (OH_AVSource + OH_AVDemuxer +
 /// OH_AudioCodec).
@@ -87,10 +88,17 @@ struct WaveJobStepResult {
 	/// Newly finalised column range, [from_column, to_column).
 	int from_column = 0;
 	int to_column = 0;
+	std::vector<uint8_t> spectrum;
 };
 
 /// Start a job.  Returns a positive id, or 0 on failure with `error` filled in.
-int32_t WaveJobStart(int fd, int duration_ms, int columns, std::string *error);
+int32_t WaveJobStart(int fd, int duration_ms, int columns, std::string *error,
+                     int audio_track = -1, bool spectrum = false);
+
+// Worker only. Release after the last step or when cancelled.
+int32_t MediaKeyStart(int fd, int track);
+bool MediaKeyStep(int32_t id, std::vector<int32_t> &times, bool &done);
+void MediaKeyRelease(int32_t id);
 
 /// Advance for at most `budget_ms`.  Returns false on a decoder failure.  `done` is
 /// set both when all columns are filled and when the stream ends early; `cancelled`

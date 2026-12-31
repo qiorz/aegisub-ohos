@@ -1,4 +1,5 @@
 import { theme } from '../core/Theme';
+import { StyleLibrary, cloneStyle, stylePresets, updateLibrary, validStyle } from '../core/StyleLibrary';
 import { image } from '@kit.ImageKit';
 import { picker } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
@@ -37,6 +38,14 @@ export struct StyleEditor {
   @State heavy: boolean = false;
   @State slanted: boolean = false;
   @State sample: image.PixelMap | null = null;
+  private library?: StyleLibrary;
+  private base?: NativeStyle;
+  private presets: NativeStyle[] = [];
+  private favorites: NativeStyle[] = [];
+  @State shelf: SelectOption[] = [];
+  @State shelfIndex: number = -1;
+  @State pendingLibraryAction: string = '';
+  @State libraryNote: string = '收藏保存在本机，其他工程也可使用';
 
   aboutToDisappear(): void {
     this.live = false;
@@ -127,7 +136,59 @@ export struct StyleEditor {
     this.updateChoices(this.families);
     this.manageFonts();
     const style = this.core.getStyle(this.styleIndex);
-    if (!style) { return; }
+    if (style) { this.loadStyle(style); }
+    this.presets = stylePresets(this.families[0] || style?.font || 'HarmonyOS Sans');
+    try {
+      this.library = new StyleLibrary(this.getUIContext().getHostContext() as common.UIAbilityContext);
+      this.favorites = this.library.read();
+    } catch { this.library = undefined; this.libraryNote = '本机样式库不可用，仍可使用内置样式'; }
+    this.refreshShelf();
+  }
+
+  private refreshShelf(): void {
+    this.shelf = this.presets.concat(this.favorites).map((s: NativeStyle, i: number): SelectOption => {
+      return { value: (i < this.presets.length ? '内置 · ' : '收藏 · ') + s.name };
+    });
+  }
+
+  private selectPreset(i: number): void {
+    if (i < 0 || i >= this.shelf.length) { return; }
+    this.shelfIndex = i;
+    this.pendingLibraryAction = '';
+    this.loadStyle(this.presets.concat(this.favorites)[i]);
+    this.libraryNote = '已载入预览。套用保留当前样式名，另建可指定新名称。';
+  }
+
+  private saveFavorite(remove: boolean): void {
+    if (!this.library) { return; }
+    const action = remove ? '移除收藏' : `替换收藏「${this.name.trim()}」`;
+    try {
+      let next = this.favorites.slice();
+      if (remove) {
+        const index = this.shelfIndex - this.presets.length;
+        if (index < 0 || index >= next.length) { return; }
+        if (this.pendingLibraryAction !== action) { this.pendingLibraryAction = action; return; }
+        next.splice(index, 1);
+      } else {
+        const style = this.readStyle();
+        if (next.some((s: NativeStyle) => s.name === style.name) && this.pendingLibraryAction !== action) {
+          this.pendingLibraryAction = action; return;
+        }
+        next = updateLibrary(next, style, this.pendingLibraryAction === action);
+      }
+      this.library.write(next);
+      this.favorites = next;
+      this.refreshShelf();
+      this.shelfIndex = remove ? -1 : this.presets.length;
+      this.libraryNote = remove ? '已移除收藏，文档样式不变' : '已存入本机样式库，尚未修改文档';
+      this.error = '';
+    } catch (e) { this.error = (e as Error).message || '样式库写入失败'; }
+    this.pendingLibraryAction = '';
+  }
+
+  private loadStyle(style: NativeStyle): void {
+    this.base = cloneStyle(style);
+    this.error = '';
     this.name = style.name;
     this.font = style.font;
     this.sizeValue = style.fontsize.toString();
@@ -140,34 +201,43 @@ export struct StyleEditor {
     this.repaint();
   }
 
+  private readStyle(): NativeStyle {
+    if (!this.base || !this.font.trim() || !this.name.trim() || /[,\x00\r\n]/.test(this.name + this.font)) {
+      throw new Error('名称和字体不能为空或含英文逗号');
+    }
+    if (!/^[0-9a-fA-F]{8}$/.test(this.color) || !/^[1-9]$/.test(this.alignValue) ||
+      !/^[0-9]{1,4}$/.test(this.marginValue) || !this.strokeValue.trim()) {
+      throw new Error('请检查颜色、描边、对齐和边距');
+    }
+    const style = cloneStyle(this.base);
+    style.name = this.name.trim();
+    style.font = this.font.trim();
+    style.fontsize = Number(this.sizeValue);
+    style.bold = this.heavy;
+    style.italic = this.slanted;
+    style.primary = parseInt(this.color, 16) ^ 0xFF000000;
+    style.outlineWidth = Number(this.strokeValue);
+    style.alignment = Number(this.alignValue);
+    style.marginV = Number(this.marginValue);
+    if (!validStyle(style)) { throw new Error('请检查字号、描边、名称长度和边距'); }
+    return style;
+  }
+
   private apply(copy: boolean): void {
     try {
-      const style: NativeStyle | null = this.core.getStyle(this.styleIndex);
-      if (!style || !this.font.trim() || !this.name.trim() || /[,\r\n]/.test(this.name + this.font)) {
-        this.error = '名称和字体不能为空或含英文逗号'; return;
+      const style = this.readStyle();
+      if (!copy && this.shelfIndex >= 0) {
+        const original = this.core.getStyle(this.styleIndex);
+        if (!original) { throw new Error('原样式已不存在'); }
+        style.name = original.name;
       }
-      if (!/^[0-9a-fA-F]{8}$/.test(this.color) || !/^[1-9]$/.test(this.alignValue) ||
-        !/^[0-9]{1,4}$/.test(this.marginValue) || !(Number(this.sizeValue) >= 1 && Number(this.sizeValue) <= 999) ||
-        !this.strokeValue.trim() || !(Number(this.strokeValue) >= 0 && Number(this.strokeValue) <= 100)) {
-        this.error = '请检查颜色、字号、描边、对齐和边距'; return;
+      if (this.core.styles().some((s: NativeStyle, i: number) => (copy || i !== this.styleIndex) && s.name === style.name)) {
+        throw new Error('该样式已存在，请使用不同的名称');
       }
-      const name = this.name.trim();
-      if (this.core.styles().some((s: NativeStyle, i: number) => (copy || i !== this.styleIndex) && s.name === name)) {
-        this.error = '该样式已存在，请使用不同的名称'; return;
-      }
-      style.name = name;
-      style.font = this.font.trim();
-      style.fontsize = Number(this.sizeValue);
-      style.bold = this.heavy;
-      style.italic = this.slanted;
-      style.primary = parseInt(this.color, 16) ^ 0xFF000000;
-      style.outlineWidth = Number(this.strokeValue);
-      style.alignment = Number(this.alignValue);
-      style.marginV = Number(this.marginValue);
-      const target = copy ? this.core.addStyle(name, this.styleIndex) : this.styleIndex;
-      this.core.updateStyle(target, style);
-      this.onApplied(name);
-    } catch { this.error = '无法更新样式，请检查名称或数值'; }
+      if (copy) { this.core.createStyle(style); }
+      else { this.core.updateStyle(this.styleIndex, style); }
+      this.onApplied(style.name);
+    } catch (e) { this.error = (e as Error).message || '无法更新样式，请检查名称或数值'; }
   }
 
   @Builder
@@ -183,7 +253,27 @@ export struct StyleEditor {
   build() {
     Scroll() {
     Column({ space: 7 }) {
-      Text('样式管理').fontWeight(FontWeight.Medium).fontColor(theme(this.light).text).fontSize(18)
+      Text('样式库与字体').fontWeight(FontWeight.Medium).fontColor(theme(this.light).text).fontSize(18)
+      Row({ space: 6 }) {
+        Select(this.shelf).value(this.shelfIndex >= 0 && this.shelfIndex < this.shelf.length ? this.shelf[this.shelfIndex].value : '选择内置样式或收藏')
+          .height(34).layoutWeight(1).font({ size: 13 }).fontColor(theme(this.light).text).backgroundColor(theme(this.light).button)
+          .onSelect((i: number) => this.selectPreset(i))
+        Button('收藏').height(32).fontSize(13).backgroundColor(theme(this.light).button).fontColor(theme(this.light).accent)
+          .enabled(this.library !== undefined).onClick(() => this.saveFavorite(false))
+        if (this.shelfIndex >= this.presets.length && this.shelfIndex >= 0) {
+          Button('移除收藏').height(32).fontSize(13).backgroundColor(theme(this.light).button).fontColor(theme(this.light).error)
+            .onClick(() => this.saveFavorite(true))
+        }
+      }.width('100%').enabled(!this.fontBusy)
+      if (this.pendingLibraryAction) {
+        Row({ space: 6 }) {
+          Text(`${this.pendingLibraryAction}？`).fontSize(13).fontColor(theme(this.light).warning).layoutWeight(1)
+          Button('取消').height(30).onClick(() => { this.pendingLibraryAction = ''; })
+          Button('确认').height(30).onClick(() => this.saveFavorite(this.pendingLibraryAction === '移除收藏'))
+        }
+      } else {
+        Text(this.libraryNote).fontSize(12).fontColor(theme(this.light).muted)
+      }
       this.field('样式名', () => this.name, (v: string) => { this.name = v; })
       this.field('字体', () => this.font, (v: string) => { this.font = v; })
       Row({ space: 8 }) {
@@ -246,7 +336,7 @@ export struct StyleEditor {
       Row({ space: 10 }) {
         Button('取消').fontColor(theme(this.light).text).backgroundColor(theme(this.light).button).onClick(() => this.onClose())
         Button('另建样式').fontColor(theme(this.light).text).backgroundColor(theme(this.light).button).onClick(() => this.apply(true))
-        Button('应用修改').backgroundColor(theme(this.light).accent).fontColor(theme(this.light).base).onClick(() => this.apply(false))
+        Button(this.shelfIndex >= 0 ? '套用到当前' : '应用修改').backgroundColor(theme(this.light).accent).fontColor(theme(this.light).base).onClick(() => this.apply(false))
       }
     }
     .padding(18).width('100%')

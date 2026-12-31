@@ -1,5 +1,11 @@
+import { ProjectBundlePanel } from '../components/ProjectBundlePanel';
+import { sweepBundles } from '../core/ProjectBundle';
+import { BilingualPanel } from '../components/BilingualPanel';
+import { VisualPanel } from '../components/VisualPanel';
+import { KaraokePanel } from '../components/KaraokePanel';
 import { gripCursor } from '../core/WorkspaceCursor';
 import { theme } from '../core/Theme';
+import { PrivacyState } from '../core/PrivacyGate';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { availableFonts } from '../components/DeckTasks';
 import { checkProject, comparisonFont } from '../core/ProjectChecks';
@@ -27,6 +33,7 @@ import { batchDeleteLines, mergeConsecutiveLines } from '../core/BatchEdit';
 @Component
 struct Index {
   @StorageProp('mukeLight') light: boolean = false;
+  @LocalStorageProp('privacyState') private privacyState: PrivacyState = PrivacyState.Checking;
   @LocalStorageProp('workbenchReady') @Watch('startWorkbench') private ready: boolean = false;
   private core(): AegisubCore { return AegisubCore.instance(); }
   private store?: DocumentStore;
@@ -150,6 +157,7 @@ struct Index {
     if (!this.ready || this.session) { return; }
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.mounted = true;
+    sweepBundles(context.cacheDir);
     this.shortcutConfig = loadShortcuts(context);
     try {
       this.workspaceStore = new WorkspaceStore(context);
@@ -173,6 +181,8 @@ struct Index {
   onBackPress(): boolean {
     if (this.shortcutsVisible) { this.shortcutsVisible = false; return true; }
     if (this.workspaceVisible) { this.workspaceVisible = false; return true; }
+    if (this.tool === '画面排版' || this.tool === '卡拉 OK' ||
+      this.tool === '对照编辑' || this.tool === '双语合并' || this.tool === '工程打包') { return true; }
     if (this.tool) { this.tool = ''; return true; }
     if (this.multi && !this.busy) { this.finishSelection(); return true; }
     if (this.aboutVisible) { this.aboutVisible = false; return true; }
@@ -374,7 +384,7 @@ struct Index {
   private openTool(name: string): void {
     const splitAt = this.caret < 0 ? -1 :
       this.draft.text.slice(0, this.caret).replace(/\r\n|\n|\r/g, '\\N').length;
-    if (!this.count || !this.commit(false)) { return; }
+    if ((!this.count && name !== '专业制作') || !this.commit(false)) { return; }
     if (name === '拆分字幕') { this.caret = splitAt; }
     if (this.multi && !this.picked.length) { this.notice('请先选择字幕行', true); return; }
     this.signal('stop');
@@ -741,6 +751,46 @@ struct Index {
   }
 
   @Builder
+  proItem(label: string, detail: string) {
+    Row({ space: 10 }) {
+      Column({ space: 4 }) {
+        Text(label).fontColor(theme(this.light).text).fontSize(15).fontWeight(FontWeight.Medium)
+        Text(detail).fontColor(theme(this.light).muted).fontSize(12).lineHeight(17)
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      Text('›').fontColor(theme(this.light).accent).fontSize(21)
+    }.width('100%').padding({ left: 14, right: 14, top: 10, bottom: 10 }).borderRadius(9)
+    .backgroundColor(theme(this.light).base).onClick(() => {
+      if (label === '样式库') { this.editStyle(); this.tool = ''; }
+      else if (label === '工程打包') { this.tool = label; }
+      else { this.openTool(label); }
+    })
+  }
+
+  @Builder
+  production() {
+    Scroll() {
+      Column({ space: 8 }) {
+        Row() {
+          Text('专业制作').fontColor(theme(this.light).text).fontSize(20).fontWeight(FontWeight.Bold)
+          Blank()
+          this.action('关闭', () => { this.tool = ''; })
+        }.width('100%').margin({ bottom: 6 })
+        if (this.current >= 0) {
+          this.proItem('画面排版', `第 ${this.current + 1} 行 · 拖动定位、旋转、缩放与矩形裁剪`)
+          this.proItem('卡拉 OK', '逐字调整时间边界，试听并生成 ASS 标签')
+          this.proItem('双语合并', '打开另一份字幕，按时间或行序对齐')
+          this.proItem('对照编辑', '并排编辑原文与译文，预览双语或单语')
+        } else {
+          Text('添加字幕行后可使用画面排版、逐字打轴与翻译。').fontColor(theme(this.light).muted).fontSize(13)
+        }
+        this.proItem('样式库', '预览、收藏和套用样式，管理本机字体副本')
+        this.proItem('工程打包', '导出 ASS、字体清单及选定素材到 ZIP')
+        Text('音轨、频谱和关键帧工具位于视频预览的波形区。').fontSize(12).fontColor(theme(this.light).muted).margin({ top: 4 })
+      }.padding(18)
+    }.width('94%').constraintSize({ maxWidth: 450, maxHeight: '94%' }).backgroundColor(theme(this.light).panel).borderRadius(16)
+  }
+
+  @Builder
   toolStrip() {
     Row({ space: 9 }) {
       if (this.multi) {
@@ -776,6 +826,7 @@ struct Index {
           }
         }
         .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).layoutWeight(1).align(Alignment.Start)
+        this.action('专业制作', () => this.openTool('专业制作'), true)
         this.action('工作区', () => { this.workspaceVisible = true; })
         if (!this.compact) { this.action('关于', () => { this.aboutVisible = true; }) }
       }
@@ -898,17 +949,54 @@ struct Index {
     }.width('100%').scrollable(ScrollDirection.Horizontal).align(Alignment.Start).backgroundColor(theme(this.light).panel)
   }
 
+  private privacyHint(): string {
+    switch (this.privacyState) {
+      case PrivacyState.NeedsRenewal:
+        return '隐私声明已更新，请在华为应用市场提供的窗口中重新确认。';
+      case PrivacyState.NeedsConsent:
+        return '请在系统弹窗中阅读并确认幕刻的隐私声明。没有弹窗？可在下方手动打开。';
+      case PrivacyState.NotRecognized:
+        return '应用市场暂未识别幕刻的隐私声明。可尝试手动打开；若仍未出现，请关闭幕刻后从桌面重新打开。';
+      case PrivacyState.Unavailable:
+        return '暂时无法连接应用市场的隐私服务，请检查网络和应用市场是否可用后重试。';
+      case PrivacyState.RequestFailed:
+        return '未能打开系统弹窗。请确认应用市场可用，再关闭幕刻并从桌面重新打开。';
+      case PrivacyState.Requesting:
+        return '正在打开华为应用市场的隐私声明…';
+      default:
+        return '正在向应用市场确认隐私声明状态…';
+    }
+  }
+
+  @Builder
+  privacyStart() {
+    Scroll() {
+      Column({ space: 16 }) {
+        Text('幕刻').fontSize(25).fontWeight(FontWeight.Bold).fontColor(theme(this.light).text)
+        Text(this.privacyHint()).fontColor(theme(this.light).muted).fontSize(15).lineHeight(23)
+          .textAlign(TextAlign.Center)
+        if (this.privacyState === PrivacyState.Checking || this.privacyState === PrivacyState.Requesting) {
+          LoadingProgress().width(32).height(32).color(theme(this.light).accent)
+        } else {
+          Button('打开隐私声明').height(42).width(190).backgroundColor(theme(this.light).accent)
+            .fontColor(theme(this.light).base).onClick(() => {
+              this.getUIContext().getHostContext()?.eventHub.emit('muke.requestConsent');
+            })
+          Button('重新查询').height(38).width(190).backgroundColor(theme(this.light).button)
+            .fontColor(theme(this.light).text).onClick(() => {
+              this.getUIContext().getHostContext()?.eventHub.emit('muke.retryPrivacy');
+            })
+        }
+      }.width('100%').constraintSize({ maxWidth: 440 }).padding(24)
+    }.width('100%').height('100%').align(Alignment.Center)
+  }
+
   build() {
     Stack() {
       if (this.ready) {
         this.workbench()
       } else {
-        Column({ space: 16 }) {
-          Text('正在等待应用市场确认隐私政策状态').fontColor(theme(this.light).text).fontSize(17)
-          Text('若长时间未进入，请检查应用市场是否可用后重试。').fontColor(theme(this.light).muted).fontSize(14)
-          Button('重新查询').backgroundColor(theme(this.light).accent).fontColor(theme(this.light).base)
-            .onClick(() => { this.getUIContext().getHostContext()?.eventHub.emit('muke.retryPrivacy'); })
-        }.padding(24)
+        this.privacyStart()
       }
     }.width('100%').height('100%').backgroundColor(theme(this.light).base)
   }
@@ -919,7 +1007,7 @@ struct Index {
       Column() {
         this.toolStrip()
         this.fileBar()
-        if (this.showDeck) {
+        if (this.showDeck && this.tool !== '卡拉 OK') {
           MediaDeck({
             vertical: this.vertical, videoFraction: this.layout.video, fontRevision: this.fontRevision,
             onSplit: (value: number, done: boolean) => {
@@ -968,7 +1056,41 @@ struct Index {
         ShortcutPanel({ config: this.shortcutConfig, onClose: () => { this.shortcutsVisible = false; },
           onSaved: (config: string) => { this.shortcutConfig = config; } })
       }
-      if (this.tool) {
+      if (this.tool === '专业制作') {
+        Column().width('100%').height('100%').backgroundColor('#AD050D15').onClick(() => { this.tool = ''; })
+        this.production()
+      } else if (this.tool === '画面排版') {
+        Column().width('100%').height('100%').backgroundColor('#AD050D15')
+        VisualPanel({ script: this.script, index: this.current, line: this.rows.items[this.current], styles: this.definitions,
+          source: this.video, timeMs: this.clock, onClose: () => { this.tool = ''; },
+          onApply: (text: string) => {
+            try {
+              this.core().setLineText(this.current, text);
+              this.tool = '';
+              this.reload(this.current, false);
+              this.notice('已更新画面排版 · 可撤销');
+            } catch (err) { this.error(err as Error); }
+          }
+        })
+      } else if (this.tool === '卡拉 OK') {
+        Column().width('100%').height('100%').backgroundColor('#AD050D15')
+        KaraokePanel({ data: this.rows.items, current: this.current, source: this.video,
+          close: () => { this.tool = ''; },
+          apply: (next: NativeLine[], index: number, label: string) => this.applyRows(next, index, label) })
+      } else if (this.tool === '双语合并' || this.tool === '对照编辑') {
+        Column().width('100%').height('100%').backgroundColor('#AD050D15')
+        BilingualPanel({ mode: this.tool, data: this.rows.items, current: this.current,
+          close: () => { this.tool = ''; },
+          apply: (next: NativeLine[], index: number, label: string) => this.applyRows(next, index, label) })
+      } else if (this.tool === '工程打包') {
+        Column().width('100%').height('100%').backgroundColor('#AD050D15')
+        ProjectBundlePanel({ script: this.script, docName: this.title, video: this.video, rows: this.rows.items,
+          styles: this.definitions, close: (saved: boolean) => {
+            this.tool = '';
+            if (saved) { this.notice('已导出 ZIP，未改变当前字幕的保存状态'); }
+          }
+        })
+      } else if (this.tool) {
         Column().width('100%').height('100%').backgroundColor('#AD050D15').onClick(() => { this.tool = ''; })
         EditTools({ mode: this.tool, data: this.rows.items, current: this.current, selection: this.picked.slice(),
           styles: this.styles, clock: this.clock, caret: this.caret,

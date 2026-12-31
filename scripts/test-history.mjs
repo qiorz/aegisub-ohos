@@ -31,6 +31,8 @@ const mock = {
   styles: d => structuredClone(d.styles), attachments: d => structuredClone(d.files),
   attachmentInsert(d, name) { d.files.push(name); return ok; },
   removeStyle(d, i) { d.styles.splice(i, 1); return 0; },
+  addStyle(d, name) { return d.styles.some(s => s.name === name) ? -1 : d.styles.push({name}) - 1; },
+  updateStyle(d, i, style) { d.styles[i] = structuredClone(style); return style.font ? ok : fail; },
   insertLine(d, i) { d.rows.splice(i, 0, line()); return i; },
   removeLine(d, i) { d.rows.splice(i, 1); return ok; },
   removeLines(d, ids) {
@@ -71,6 +73,15 @@ globalThis.historyMock = mock;
 const { AegisubCore } = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
 delete globalThis.historyMock;
 const make = () => AegisubCore.isolated();
+test('从库中新建完整样式只需撤销一次，失败保留重做栈', () => {
+  const core = make(), initial = core.styles();
+  const style = {name: '译文', font: 'Example', bold: true, spacing: 5};
+  core.createStyle(style); assert.deepEqual(core.styles(), [...initial, style]);
+  assert.ok(core.undo()); assert.deepEqual(core.styles(), initial);
+  assert.throws(() => core.createStyle({...style, font:''}));
+  assert.throws(() => core.createStyle(initial[0])); assert.deepEqual(core.styles(), initial);
+  assert.ok(core.redo()); assert.deepEqual(core.styles(), [...initial, style]);
+});
 
 test("整句所有字段、末尾追加、撤销与重做均保持行 ID", () => {
   const c = make(), original = c.lines();
