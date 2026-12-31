@@ -14,23 +14,35 @@ import { AegisubCore } from '../core/AegisubCore';
 import { runWorkbenchProbe, runLongWaveProbe } from '../core/WorkbenchProbe';
 import { MediaFiles } from '../core/MediaFiles';
 import { PortSettings } from '../core/PortSettings';
+import { mayStart, PrivacyGate } from '../core/PrivacyGate';
+import { ExternalOpen } from '../core/ExternalOpen';
 
 const DOMAIN = 0xA361;
 const TAG = 'Muke';
 
 export default class EntryAbility extends UIAbility {
+  private storage: LocalStorage = new LocalStorage();
+  private gate: PrivacyGate = new PrivacyGate(() => mayStart(this.context), () => this.prepare());
+  private started: boolean = false;
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    // Touching the singleton here proves the native library loaded before the
-    // first page is built: if libaegisub_ohos.so failed to load, this throws
-    // with a clear stack instead of failing later inside a click handler.
+    this.storage.setOrCreate('workbenchReady', false);
+    ExternalOpen.receive(want);
+    try {
+      this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+    } catch { hilog.warn(DOMAIN, TAG, 'Unable to apply system color mode'); }
+    this.context.eventHub.on('muke.retryPrivacy', () => this.gate.refresh());
+  }
+
+  private prepare(): void {
     const core = AegisubCore.instance();
     if (this.context.applicationInfo.debug) { hilog.info(DOMAIN, TAG, 'Core %{public}s ready', core.version); }
 
     // onDestroy is not guaranteed after a force-stop or a system kill.
     MediaFiles.sweep(this.context);
-    this.checkProbe(want);
+    this.checkProbe(this.launchWant);
 
-    // Apply the stored language preference **before the first page is built**.
+    // Apply preferences before constructing the workbench.
     //
     // A preference that is saved but never acted on is not a preference, and the settings page would
     // look correct while the interface stayed in whatever language the device happened to use.  Doing it
@@ -59,11 +71,18 @@ export default class EntryAbility extends UIAbility {
                  detail);
     }
 
-    this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+    this.started = true;
+    this.storage.set('workbenchReady', true);
+    ExternalOpen.enable();
+  }
+
+  onForeground(): void {
+    this.gate.refresh();
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    this.checkProbe(want);
+    if (!this.started || mayStart(this.context)) { ExternalOpen.receive(want); }
+    if (this.started) { this.checkProbe(want); }
   }
 
   private checkProbe(want: Want): void {
@@ -75,7 +94,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    windowStage.loadContent('pages/Index', (err) => {
+    this.gate.refresh();
+    windowStage.loadContent('pages/Index', this.storage, (err) => {
       if (err.code) {
         hilog.error(DOMAIN, TAG, 'failed to load the content: %{public}s', JSON.stringify(err));
         return;
@@ -85,7 +105,10 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
-    MediaFiles.sweep(this.context);
+    this.gate.stop();
+    ExternalOpen.reset();
+    this.context.eventHub.off('muke.retryPrivacy');
+    if (this.started) { MediaFiles.sweep(this.context); }
     hilog.info(DOMAIN, TAG, 'ability destroyed');
   }
 }

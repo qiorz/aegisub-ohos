@@ -1,4 +1,4 @@
-import { fileIo } from '@kit.CoreFileKit';
+import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { taskpool } from '@kit.ArkTS';
 import nativeAegisub from 'libaegisub_ohos.so';
 import { AegisubNative, NativeWaveStep } from '../core/NativeTypes';
@@ -158,16 +158,55 @@ export async function checkedFrame(script: string, ms: number, w: number, h: num
 }
 
 @Concurrent
-function listFamilies(): string {
+function listFamilies(filesDir: string): string {
   const api = nativeAegisub as AegisubNative;
+  if (filesDir) { api.subtitleFontStore(filesDir, 'list', -1); }
   return api.subtitleFontNames();
 }
 
-export async function availableFonts(): Promise<string[]> {
-  const text = await frames.execute(new taskpool.Task(listFamilies)) as string;
+export async function availableFonts(filesDir: string = ''): Promise<string[]> {
+  const text = await frames.execute(new taskpool.Task(listFamilies, filesDir)) as string;
   const names: string[] = [];
   for (const name of text.split('\n')) {
     if (name && !names.includes(name)) { names.push(name); }
   }
   return names;
+}
+
+export interface ImportedFace {
+  slot: number;
+  name: string;
+}
+
+export interface FontLibrary {
+  added: string;
+  copies: ImportedFace[];
+  names: string[];
+}
+
+// Use the same queue as checkedFrame. The picker grant is only needed while
+// the worker copies the file; no URI or descriptor is persisted.
+@Concurrent
+function updateFonts(filesDir: string, action: string, uri: string, slot: number): string {
+  const api = nativeAegisub as AegisubNative;
+  if (action !== 'add') { return api.subtitleFontStore(filesDir, action, slot); }
+  if (!uri.startsWith('file://') || !/\.(ttf|otf)$/i.test(new fileUri.FileUri(uri).name)) {
+    return '-请选择 TTF 或 OTF 字体文件';
+  }
+  const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+  try { return api.subtitleFontStore(filesDir, action, file.fd); }
+  finally { fileIo.closeSync(file); }
+}
+
+export async function fontLibrary(filesDir: string, action: string = 'list', uri: string = '', slot: number = -1): Promise<FontLibrary> {
+  const text = await frames.execute(new taskpool.Task(updateFonts, filesDir, action, uri, slot)) as string;
+  if (!text.startsWith('+')) { throw new Error(text.slice(1) || '字体库不可用'); }
+  const rows = text.split('\n');
+  const copies: ImportedFace[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const pair = rows[i].split('\t');
+    copies.push({ slot: Number(pair[0]), name: pair[1] });
+  }
+  const names = await availableFonts();
+  return { added: rows[0].slice(1), copies: copies, names: names };
 }

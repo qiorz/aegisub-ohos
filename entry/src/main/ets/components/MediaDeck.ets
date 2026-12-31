@@ -1,3 +1,5 @@
+import { gripCursor } from '../core/WorkspaceCursor';
+import { GRIP, clampVideo } from '../core/Workspace';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { media } from '@kit.MediaKit';
 import { fileIo } from '@kit.CoreFileKit';
@@ -26,6 +28,7 @@ export struct MediaDeck {
   @Prop @Watch('rangeChanged') startMs: number = 0;
   @Prop @Watch('rangeChanged') endMs: number = 0;
   @Prop @Watch('receive') command: string = '';
+  onFocusWave: () => void = () => {};
   onCommit: () => void = () => {};
   onMark: (start: number, end: number) => void = () => {};
   onPosition: (ms: number) => void = () => {};
@@ -603,9 +606,53 @@ export struct MediaDeck {
     this.control('seek:' + at);
   }
 
+  @Prop vertical: boolean = false;
+  @Prop videoFraction: number = 0.38;
+  @Prop @Watch('invalidateFrame') fontRevision: number = 0;
+  onSplit: (fraction: number, done: boolean) => void = () => {};
+  @State private extent: number = 0;
+  @State private waveWidth: number = 0;
+  @State private splitting: boolean = false;
+  @State private overGrip: boolean = false;
+  private dragOrigin: number = 0;
+
+  private pictureExtent(): number {
+    return clampVideo(this.extent, this.videoFraction, this.vertical);
+  }
+
+  private resizePicture(delta: number, done: boolean): void {
+    const usable = this.extent - GRIP;
+    if (usable <= 0) { return; }
+    const value = clampVideo(this.extent, (this.dragOrigin + delta) / usable, this.vertical);
+    if (value > 0) { this.onSplit(value / usable, done); }
+  }
+
+  @Builder
+  private divider() {
+    Stack() {
+      Column().width(this.vertical ? 58 : 4).height(this.vertical ? 4 : 58).borderRadius(2)
+        .backgroundColor(this.splitting || this.overGrip ? MINT : '#657B91')
+    }
+    .id('splitVideo').accessibilityText('拖动调整视频和波形')
+    .width(this.vertical ? '100%' : GRIP).height(this.vertical ? GRIP : '100%').flexShrink(0)
+    .backgroundColor(this.splitting ? '#244752' : '#172334')
+    .onHover((over: boolean) => {
+      this.overGrip = over; gripCursor(this.getUIContext(), over, this.vertical);
+    })
+    .onDisAppear(() => { if (this.overGrip) { this.overGrip = false; gripCursor(this.getUIContext(), false, this.vertical); } })
+    .gesture(PanGesture({ direction: this.vertical ? PanDirection.Vertical : PanDirection.Horizontal, distance: 1 })
+      .onActionStart(() => { this.dragOrigin = this.pictureExtent(); this.splitting = true; })
+      .onActionUpdate((e: GestureEvent) => this.resizePicture(this.vertical ? e.offsetY : e.offsetX, false))
+      .onActionEnd((e: GestureEvent) => {
+        this.splitting = false; this.resizePicture(this.vertical ? e.offsetY : e.offsetX, true);
+      })
+      .onActionCancel(() => { this.splitting = false; this.resizePicture(0, true); }))
+  }
+
   private keyboard(e: KeyEvent): boolean {
     if (e.type !== KeyType.Down) { return false; }
-    if (e.getModifierKeyState && e.getModifierKeyState(['Ctrl'])) { return false; }
+    if (e.metaKey || (e.getModifierKeyState && (e.getModifierKeyState(['Ctrl']) ||
+      e.getModifierKeyState(['Alt']) || e.getModifierKeyState(['Shift'])))) { return false; }
     switch (e.keyCode) {
       case KeyCode.KEYCODE_R:
       case KeyCode.KEYCODE_S:
@@ -631,7 +678,7 @@ export struct MediaDeck {
   }
 
   build() {
-    Row() {
+    Flex({ direction: this.vertical ? FlexDirection.Column : FlexDirection.Row }) {
       Stack() {
         XComponent({ type: XComponentType.SURFACE, controller: this.surface })
           .width(this.pictureWidth() > 0 ? this.pictureWidth() : '100%')
@@ -652,18 +699,20 @@ export struct MediaDeck {
             .objectFit(ImageFit.Fill).hitTestBehavior(HitTestMode.None)
         }
       }
-      .width('38%').height('100%').backgroundColor(Color.Black).clip(true)
+      .width(this.vertical ? '100%' : this.pictureExtent()).height(this.vertical ? this.pictureExtent() : '100%')
+      .flexShrink(0).backgroundColor(Color.Black).clip(true)
       .onAreaChange((_, area) => {
         this.boxW = Number(area.width);
         this.boxH = Number(area.height);
         this.invalidateFrame();
       })
 
+      this.divider()
       Column({ space: 7 }) {
         Row({ space: 10 }) {
           Text(this.status).fontSize(12).fontColor(MINT).maxLines(1).layoutWeight(1)
-          Text(stamp(this.cursorMs)).fontSize(this.boxW < 228 ? 12 : 15).fontColor(Color.White).fontWeight(FontWeight.Medium)
-          if (this.boxW >= 165) {
+          Text(stamp(this.cursorMs)).fontSize(this.waveWidth < 385 ? 12 : 15).fontColor(Color.White).fontWeight(FontWeight.Medium)
+          if (this.waveWidth >= 325) {
             Text('/  ' + stamp(this.duration)).fontSize(12).fontColor(DIM)
           }
         }
@@ -696,29 +745,33 @@ export struct MediaDeck {
               this.mark(ms, e.button === MouseButton.Left);
             }
           })
+          .onFocus(() => this.onFocusWave())
           .onKeyEvent((e: KeyEvent) => this.keyboard(e))
 
-        Row({ space: this.boxW < 228 ? 3 : 6 }) {
+        Row({ space: this.waveWidth < 385 ? 3 : 6 }) {
           this.deckButton('播放', () => this.control('play'), true)
-          this.deckButton(this.boxW < 228 ? '试听' : '试听本行', () => this.control('line'))
+          this.deckButton(this.waveWidth < 385 ? '试听' : '试听本行', () => this.control('line'))
           this.deckButton('停止', () => this.control('stop'))
           this.deckButton('−', () => this.zoom(2))
           this.deckButton('+', () => this.zoom(0.5))
         }
         .width('100%')
         Row({ space: 8 }) {
-          Text((this.boxW < 228 ? 'I ' : '左键 / I  起点  ') + stamp(this.startMs))
+          Text((this.waveWidth < 385 ? 'I ' : '左键 / I  起点  ') + stamp(this.startMs))
             .fontSize(11).fontColor(MINT).layoutWeight(1).maxLines(1)
-          Text((this.boxW < 228 ? 'O ' : '右键 / O  终点  ') + stamp(this.endMs))
+          Text((this.waveWidth < 385 ? 'O ' : '右键 / O  终点  ') + stamp(this.endMs))
             .fontSize(11).fontColor('#FFA77C').layoutWeight(1).maxLines(1)
-          if (this.boxW >= 250) {
+          if (this.waveWidth >= 450) {
             Text('点刻度定位').fontSize(11).fontColor(DIM).maxLines(1)
           }
         }
         .width('100%')
       }
-      .layoutWeight(1).height('100%').padding(10)
+      .width(this.vertical ? '100%' : Math.max(1, this.extent - GRIP - this.pictureExtent()))
+      .height(this.vertical ? Math.max(1, this.extent - GRIP - this.pictureExtent()) : '100%').padding(10)
+      .onAreaChange((_, area) => { this.waveWidth = Number(area.width); })
     }
     .width('100%').height('100%').backgroundColor('#101722')
+    .onAreaChange((_, area) => { this.extent = Number(this.vertical ? area.height : area.width); })
   }
 }

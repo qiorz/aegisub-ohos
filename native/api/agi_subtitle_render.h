@@ -46,6 +46,9 @@ const char *agi_subtitle_font_family(void);
 /// Newline-separated names, with the actual fallback first.
 const char *agi_subtitle_font_names(void);
 
+/// List private copies, add from a borrowed read-only fd, or remove a known slot.
+const char *agi_subtitle_font_store(const char *base, const char *action, int32_t value);
+
 /// Non-zero once a renderer exists, which is only after the first successful render.
 int32_t agi_subtitle_render_available(void);
 

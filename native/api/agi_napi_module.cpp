@@ -3338,6 +3338,17 @@ napi_value js_subtitle_fonts(napi_env env, napi_callback_info) {
 	return make_string(env, agi_subtitle_font_names());
 }
 
+napi_value js_subtitle_font_store(napi_env env, napi_callback_info info) {
+	size_t argc = 3;
+	napi_value argv[3] = {};
+	napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+	std::string base, action;
+	int32_t value = -1;
+	if (argc != 3 || !read_string(env, argv[0], base) || !read_string(env, argv[1], action) ||
+	    napi_get_value_int32(env, argv[2], &value) != napi_ok) return make_string(env, "-无效的字体操作");
+	return make_string(env, agi_subtitle_font_store(base.c_str(), action.c_str(), value));
+}
+
 napi_value js_render_subtitle_line(napi_env env, napi_callback_info info) {
 	size_t argc = 4;
 	napi_value argv[4] = {};
@@ -3727,6 +3738,7 @@ napi_value Init(napi_env env, napi_value exports) {
 		{"glProbeInContext", nullptr, js_gl_probe_in_context, nullptr, nullptr, nullptr, napi_default, nullptr},
 		// Renders with libass and returns the layer in one call, so ArkTS never holds a libass object.
 		{"subtitleFontNames", nullptr, js_subtitle_fonts, nullptr, nullptr, nullptr, napi_default, nullptr},
+		{"subtitleFontStore", nullptr, js_subtitle_font_store, nullptr, nullptr, nullptr, napi_default, nullptr},
 		{"renderSubtitleLine", nullptr, js_render_subtitle_line, nullptr, nullptr, nullptr, napi_default, nullptr},
 		{"waveTouch", nullptr, js_wave_touch, nullptr, nullptr, nullptr, napi_default, nullptr},
 		{"waveRender", nullptr, js_wave_render, nullptr, nullptr, nullptr, napi_default, nullptr},

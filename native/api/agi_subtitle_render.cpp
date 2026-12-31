@@ -25,6 +25,7 @@
 
 #include "agi_core_c_api.h"
 #include "agi_subtitle_render.h"
+#include "agi_font_store.h"
 #include "agi_wave_internal.h"
 
 #include <ass.h>
@@ -59,6 +60,7 @@ struct SubtitleRender {
 	std::string font_path;
 	std::string family;
 	std::vector<LocalFace> fonts;
+	font_store::Store imported;
 	std::vector<std::string> registered;
 	agi_wave_view *view = nullptr;
 	/// The frame size last given to libass, so it is only reset when it actually changes.
@@ -102,15 +104,14 @@ void scan_fonts(SubtitleRender &state) {
 	if (!state.fonts.empty()) return;
 	const std::string dir = state.font_dir.empty() ? "/system/fonts" : state.font_dir;
 	DIR *handle = opendir(dir.c_str());
-	if (!handle) return;
 	std::vector<std::string> files;
-	while (auto entry = readdir(handle)) {
+	while (auto entry = handle ? readdir(handle) : nullptr) {
 		std::string name(entry->d_name);
 		if ((name.ends_with(".ttf") || name.ends_with(".otf") || name.ends_with(".ttc")) &&
 			name.find("Emoji") == std::string::npos && name.find("Symbol") == std::string::npos)
 			files.push_back(name);
 	}
-	closedir(handle);
+	if (handle) closedir(handle);
 	std::sort(files.begin(), files.end(), [](auto const &a, auto const &b) {
 		return priority(a) != priority(b) ? priority(a) < priority(b) : a < b;
 	});
@@ -150,6 +151,9 @@ void scan_fonts(SubtitleRender &state) {
 	}
 	FT_Done_FreeType(ft);
 	state.fonts.insert(state.fonts.end(), latin.begin(), latin.end());
+	for (const auto &copy : state.imported.copies) {
+		if (!copy.name.empty()) state.fonts.push_back({copy.name, copy.path});
+	}
 	if (!state.fonts.empty()) {
 		state.font_path = state.fonts.front().path;
 		state.family = state.fonts.front().name;
@@ -191,7 +195,11 @@ bool prepare_fonts(SubtitleRender &s) {
 	std::vector<unsigned char> bytes;
 	size_t budget = 160 * 1024 * 1024;
 	for (const auto &path : required) {
-		if (!read_file(path, bytes) || bytes.size() > budget) return false;
+		if (!s.imported.dir.empty() && path.starts_with(s.imported.dir + "/")) {
+			const auto &copies = s.imported.copies;
+			auto it = std::find_if(copies.begin(), copies.end(), [&path](const auto &copy) { return copy.path == path; });
+			if (it == copies.end() || !s.imported.read_slot(it->slot, budget, bytes)) return false;
+		} else if (!read_file(path, bytes) || bytes.size() > budget) return false;
 		budget -= bytes.size();
 		ass_add_font(s.library, path.c_str(), reinterpret_cast<const char *>(bytes.data()), static_cast<int>(bytes.size()));
 	}
@@ -216,7 +224,51 @@ bool ensure_ready(SubtitleRender &s, const char *script, std::string &error) {
 	return true;
 }
 
+void invalidate_fonts(SubtitleRender &s) {
+	clear_renderer(s);
+	s.fonts.clear();
+	s.font_path.clear();
+	s.family.clear();
+}
+
 } // namespace
+
+// First line: +[new family] or -error. Rows: slot TAB family. An invalid
+// private copy has an empty family; it can be removed but never rendered.
+const char *agi_subtitle_font_store(const char *base, const char *action, int32_t value) try {
+	auto &s = g_subtitle;
+	std::lock_guard<std::mutex> lock(s.mutex);
+	auto &store = s.imported;
+	const bool first = store.dir.empty();
+	if (!base || !action || !store.open_dir(base)) return "-无法打开应用字体目录";
+	if (first && !store.copies.empty()) invalidate_fonts(s);
+	static thread_local std::string result;
+	result = "+";
+	if (!strcmp(action, "add")) {
+		std::vector<unsigned char> bytes;
+		if (!font_store::read_bytes(value, font_store::single, bytes)) return "-文件无法读取或超过 32 MiB";
+		auto name = font_store::inspect_face(bytes);
+		if (name.empty()) return "-无效或不支持的 TTF / OTF 字体";
+		scan_fonts(s);
+		for (const auto &font : s.fonts)
+			if (!strcasecmp(font.name.c_str(), name.c_str())) return "-本机已有同名字体，请直接选择或先移除旧副本";
+		size_t total = bytes.size();
+		for (const auto &copy : store.copies) total += copy.size;
+		if (store.copies.size() >= font_store::slots || total > font_store::quota)
+			return "-字体库上限为 16 个、共 96 MiB，请先移除部分副本";
+		if (!store.save(bytes, name)) return "-无法保存字体，请检查可用空间";
+		invalidate_fonts(s);
+		result += name;
+	} else if (!strcmp(action, "remove")) {
+		if (!store.remove(value)) return "-无法移除字体副本";
+		invalidate_fonts(s);
+	} else if (strcmp(action, "list")) return "-未知字体操作";
+	for (const auto &copy : store.copies)
+		result += "\n" + std::to_string(copy.slot) + "\t" + copy.name;
+	return result.c_str();
+} catch (...) {
+	return "-字体操作失败";
+}
 
 const char *agi_subtitle_font_names() {
 	std::lock_guard<std::mutex> lock(g_subtitle.mutex);
@@ -400,8 +452,5 @@ void agi_subtitle_render_set_font_dir(const char *dir) {
 		return;
 	// A different directory invalidates the chosen font, so it is re-chosen on the next frame.
 	g_subtitle.font_dir = next;
-	clear_renderer(g_subtitle);
-	g_subtitle.fonts.clear();
-	g_subtitle.font_path.clear();
-	g_subtitle.family.clear();
+	invalidate_fonts(g_subtitle);
 }

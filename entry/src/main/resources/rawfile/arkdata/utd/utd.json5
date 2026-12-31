@@ -1,0 +1,28 @@
+{
+  "UniformDataTypeDeclarations": [
+    {
+      "TypeId": "io.github.qiorz.muke.ass",
+      "BelongingToTypes": ["general.plain-text"],
+      "FilenameExtensions": [".ass"],
+      "MIMETypes": ["text/x-ass", "application/x-ass"],
+      "Description": "Advanced SubStation Alpha",
+      "ReferenceURL": ""
+    },
+    {
+      "TypeId": "io.github.qiorz.muke.ssa",
+      "BelongingToTypes": ["general.plain-text"],
+      "FilenameExtensions": [".ssa"],
+      "MIMETypes": ["text/x-ssa", "application/x-ssa"],
+      "Description": "SubStation Alpha",
+      "ReferenceURL": ""
+    },
+    {
+      "TypeId": "io.github.qiorz.muke.srt",
+      "BelongingToTypes": ["general.plain-text"],
+      "FilenameExtensions": [".srt"],
+      "MIMETypes": ["application/x-subrip", "text/srt"],
+      "Description": "SubRip",
+      "ReferenceURL": ""
+    }
+  ]
+}

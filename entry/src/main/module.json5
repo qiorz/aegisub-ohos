@@ -25,6 +25,14 @@
           {
             "entities": ["entity.system.home"],
             "actions": ["action.system.home"]
+          },
+          {
+            "actions": ["ohos.want.action.viewData"],
+            "uris": [
+              { "scheme": "file", "type": "io.github.qiorz.muke.ass", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "io.github.qiorz.muke.ssa", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "io.github.qiorz.muke.srt", "linkFeature": "FileOpen" }
+            ]
           }
         ]
       }

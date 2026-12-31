@@ -1,15 +1,13 @@
+import { theme } from '../core/Theme';
 import { NativeLine } from '../core/NativeTypes';
 import { batchSetStyle, batchShiftTimes, splitLineAt, checkSubtitleQuality, QualityIssue, ShiftPart } from '../core/BatchEdit';
 import { milliseconds, stamp } from '../core/SubtitleText';
 
-const MINT: string = '#61E5CB';
-const PALE: string = '#E8F0FA';
-const SUB: string = '#ABC0D5';
-const DARK: string = '#101C2B';
 const PAGE_SIZE: number = 30;
 
 @Component
 export struct EditTools {
+  @StorageProp('mukeLight') light: boolean = false;
   mode: string = '';
   data: NativeLine[] = [];
   selection: number[] = [];
@@ -81,7 +79,7 @@ export struct EditTools {
   @Builder
   chip(title: string, selected: boolean, click: () => void) {
     Button(title, { type: ButtonType.Normal }).height(34).borderRadius(7).fontSize(13)
-      .fontColor(selected ? DARK : PALE).backgroundColor(selected ? MINT : '#30445C')
+      .fontColor(selected ? theme(this.light).base : theme(this.light).text).backgroundColor(selected ? theme(this.light).accent : theme(this.light).button)
       .padding({ left: 12, right: 12 }).onClick(click)
   }
 
@@ -89,7 +87,7 @@ export struct EditTools {
   shiftPanel() {
     Column({ space: 12 }) {
       if (this.selection.length) {
-        Text(`仅修改选中的 ${this.selection.length} 行`).fontColor(MINT).fontSize(14)
+        Text(`仅修改选中的 ${this.selection.length} 行`).fontColor(theme(this.light).accent).fontSize(14)
       } else {
         Row({ space: 6 }) {
           this.chip(`全部 ${this.data.length} 行`, this.scope === 0, () => { this.scope = 0; })
@@ -101,34 +99,34 @@ export struct EditTools {
         this.chip('提前', this.earlier, () => { this.earlier = true; })
         this.chip('延后', !this.earlier, () => { this.earlier = false; })
         TextInput({ text: this.amount, placeholder: '秒或时间码' }).height(36).layoutWeight(1)
-          .fontColor(PALE).fontSize(15).backgroundColor(DARK).onChange((s: string) => { this.amount = s; })
-        Text('秒').fontColor(SUB).fontSize(14)
+          .fontColor(theme(this.light).text).fontSize(15).backgroundColor(theme(this.light).base).onChange((s: string) => { this.amount = s; })
+        Text('秒').fontColor(theme(this.light).muted).fontSize(14)
       }.width('100%')
       Row({ space: 6 }) {
         this.chip('起止时间', this.part === 0, () => { this.part = 0; })
         this.chip('仅开始', this.part === 1, () => { this.part = 1; })
         this.chip('仅结束', this.part === 2, () => { this.part = 2; })
       }
-      Text('精确到 0.01 秒。含选区内注释；若出现负值、倒置或越界，整批取消。').fontSize(13).fontColor(SUB)
+      Text('精确到 0.01 秒。含选区内注释；若出现负值、倒置或越界，整批取消。').fontSize(13).fontColor(theme(this.light).muted)
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   @Builder
   splitPanel() {
     Column({ space: 10 }) {
-      Text('移动滑块选择断句位置。留空时按两段文字长度分配时间。').fontColor(SUB).fontSize(13)
-      Text(this.data[this.current].text.substring(0, this.splitIndex)).fontColor(PALE).width('100%').fontSize(16)
-      Divider().color('#40606D')
-      Text(this.data[this.current].text.substring(this.splitIndex)).fontColor(MINT).width('100%').fontSize(16)
+      Text('移动滑块选择断句位置。留空时按两段文字长度分配时间。').fontColor(theme(this.light).muted).fontSize(13)
+      Text(this.data[this.current].text.substring(0, this.splitIndex)).fontColor(theme(this.light).text).width('100%').fontSize(16)
+      Divider().color(theme(this.light).line)
+      Text(this.data[this.current].text.substring(this.splitIndex)).fontColor(theme(this.light).accent).width('100%').fontSize(16)
       Slider({ value: this.splitIndex, min: 0, max: Math.max(this.data[this.current].text.length, 1), step: 1 })
-        .selectedColor(MINT).onChange((n: number) => { this.splitIndex = Math.round(n); })
+        .selectedColor(theme(this.light).accent).onChange((n: number) => { this.splitIndex = Math.round(n); })
       Row({ space: 8 }) {
         TextInput({ text: this.at, placeholder: '自动分配 · 可输入切分时间码' }).height(36).layoutWeight(1)
-          .fontColor(PALE).backgroundColor(DARK).fontSize(13).onChange((s: string) => { this.at = s; })
+          .fontColor(theme(this.light).text).backgroundColor(theme(this.light).base).fontSize(13).onChange((s: string) => { this.at = s; })
         this.chip('播放位置', false, () => { this.at = stamp(this.clock); })
         this.chip('自动', !this.at, () => { this.at = ''; })
       }.width('100%')
-      Text(`${stamp(this.data[this.current].start)} — ${stamp(this.data[this.current].end)} · 行内特效请在拆分后核对`).fontSize(12).fontColor(SUB)
+      Text(`${stamp(this.data[this.current].start)} — ${stamp(this.data[this.current].end)} · 行内特效请在拆分后核对`).fontSize(12).fontColor(theme(this.light).muted)
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -136,8 +134,8 @@ export struct EditTools {
   qualityPanel() {
     Row({ space: 10 }) {
       Select([{ value: '全部提示' }, { value: '空白' }, { value: '时长' }, { value: '阅读速度' }, { value: '顺序' }, { value: '重叠' }])
-        .selected(this.filter).onSelect((i: number) => this.showIssues(i, 0)).fontColor(PALE).backgroundColor(DARK)
-      Text(`${this.total} 处`).fontColor(MINT).fontSize(15)
+        .selected(this.filter).onSelect((i: number) => this.showIssues(i, 0)).fontColor(theme(this.light).text).backgroundColor(theme(this.light).base)
+      Text(`${this.total} 处`).fontColor(theme(this.light).accent).fontSize(15)
       Blank()
       if (this.page > 0) {
         this.chip('上一页', false, () => this.showIssues(this.filter, this.page - 1))
@@ -146,21 +144,21 @@ export struct EditTools {
         this.chip('下一页', false, () => this.showIssues(this.filter, this.page + 1))
       }
     }.width('100%')
-    Text('忽略注释，同层同样式才查重叠。时长 0.5–10 秒，阅读速度参考 9 字/秒。点选提示跳到原行。').fontColor(SUB).fontSize(13)
+    Text('忽略注释，同层同样式才查重叠。时长 0.5–10 秒，阅读速度参考 9 字/秒。点选提示跳到原行。').fontColor(theme(this.light).muted).fontSize(13)
     List({ space: 5, scroller: this.listScroll }) {
       if (!this.total) {
-        ListItem() { Text('此范围未发现问题').fontColor(MINT).padding(12) }
+        ListItem() { Text('此范围未发现问题').fontColor(theme(this.light).accent).padding(12) }
       }
       ForEach(this.visible, (q: QualityIssue) => {
         ListItem() {
           Row({ space: 8 }) {
-            Text(`第 ${q.index + 1} 行`).fontColor(MINT).width(86).fontSize(13)
+            Text(`第 ${q.index + 1} 行`).fontColor(theme(this.light).accent).width(86).fontSize(13)
             Column({ space: 4 }) {
-              Text(q.message).fontColor(PALE).fontSize(14)
-              Text(this.data[q.index].text || '（空白）').fontColor(SUB).fontSize(12).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(q.message).fontColor(theme(this.light).text).fontSize(14)
+              Text(this.data[q.index].text || '（空白）').fontColor(theme(this.light).muted).fontSize(12).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-            Text('›').fontSize(20).fontColor(SUB)
-          }.width('100%').padding(10).backgroundColor(DARK).borderRadius(8)
+            Text('›').fontSize(20).fontColor(theme(this.light).muted)
+          }.width('100%').padding(10).backgroundColor(theme(this.light).base).borderRadius(8)
         }.onClick(() => this.locate(q.index))
       }, (q: QualityIssue) => `${q.index}:${q.kind}`)
     }.width('100%').layoutWeight(1)
@@ -169,7 +167,7 @@ export struct EditTools {
   build() {
     Column({ space: 14 }) {
       Row() {
-        Text(this.mode).fontWeight(FontWeight.Bold).fontSize(19).fontColor(PALE)
+        Text(this.mode).fontWeight(FontWeight.Bold).fontSize(19).fontColor(theme(this.light).text)
         Blank()
         this.chip('关闭', false, this.close)
       }.width('100%')
@@ -181,16 +179,16 @@ export struct EditTools {
             if (this.mode === '平移时间') { this.shiftPanel() }
             else if (this.mode === '拆分字幕') { this.splitPanel() }
             else {
-              Text(`将选中 ${this.selection.length} 行改为以下样式`).fontColor(SUB).fontSize(14).margin({ bottom: 10 })
-              Select(this.styles).value(this.style).fontColor(PALE).backgroundColor(DARK)
+              Text(`将选中 ${this.selection.length} 行改为以下样式`).fontColor(theme(this.light).muted).fontSize(14).margin({ bottom: 10 })
+              Select(this.styles).value(this.style).fontColor(theme(this.light).text).backgroundColor(theme(this.light).base)
                 .onSelect((i: number) => { this.style = this.styles[i].value as string; })
             }
           }.width('100%')
         }.layoutWeight(1).width('100%').align(Alignment.TopStart)
-        if (this.error) { Text(this.error).fontColor('#FFAC91').fontSize(13) }
+        if (this.error) { Text(this.error).fontColor(theme(this.light).error).fontSize(13) }
         this.chip('应用修改', true, () => this.submit())
       }
     }.width('92%').height('86%').constraintSize({ maxWidth: 580, maxHeight: this.mode === '字幕质检' ? 600 : 400 })
-      .padding(18).backgroundColor('#19293C').borderRadius(16).alignItems(HorizontalAlign.Start)
+      .padding(18).backgroundColor(theme(this.light).panel).borderRadius(16).alignItems(HorizontalAlign.Start)
   }
 }

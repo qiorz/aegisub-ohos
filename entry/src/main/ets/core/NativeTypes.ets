@@ -941,6 +941,7 @@ export interface AegisubNative {  /** Core version, e.g. "3.5.0-ohos.1". */
    * layout are not things ArkTS can check.
    */
   subtitleFontNames(): string;
+  subtitleFontStore(filesDir: string, action: string, value: number): string;
   renderSubtitleLine(script: string, atMs: number, width: number, height: number): SubtitleLayer;
 
   /**

@@ -1,10 +1,14 @@
+import { theme } from '../core/Theme';
 import { image } from '@kit.ImageKit';
-import { checkedFrame } from './DeckTasks';
+import { picker } from '@kit.CoreFileKit';
+import { common } from '@kit.AbilityKit';
+import { checkedFrame, fontLibrary, ImportedFace } from './DeckTasks';
 import { NativeStyle } from '../core/NativeTypes';
 import { AegisubCore } from '../core/AegisubCore';
 
 @Component
 export struct StyleEditor {
+  @StorageProp('mukeLight') light: boolean = false;
   styleIndex: number = 0;
   onClose: () => void = () => {};
   onApplied: (name: string) => void = () => {};
@@ -22,6 +26,13 @@ export struct StyleEditor {
   private paintVersion: number = 0;
   private timer: number = -1;
   families: string[] = [];
+  onFontsChanged: (names: string[]) => void = () => {};
+  @State fontBusy: boolean = false;
+  @State confirmRemove: boolean = false;
+  @State copies: ImportedFace[] = [];
+  @State copyChoices: SelectOption[] = [];
+  @State copyIndex: number = 0;
+  @State fontNote: string = '应用内副本 · 最多 16 个，共 96 MiB';
   @State choices: SelectOption[] = [];
   @State heavy: boolean = false;
   @State slanted: boolean = false;
@@ -59,16 +70,62 @@ export struct StyleEditor {
     } catch { if (this.live && token === this.paintVersion) { this.sample = null; } }
   }
 
+  private async manageFonts(action: string = 'list'): Promise<void> {
+    if (this.fontBusy) { return; }
+    this.fontBusy = true;
+    this.confirmRemove = false;
+    this.error = '';
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      let uri = '';
+      if (action === 'add') {
+        const options = new picker.DocumentSelectOptions();
+        options.maxSelectNumber = 1;
+        options.fileSuffixFilters = ['字体|.ttf,.otf'];
+        const selected = await new picker.DocumentViewPicker(context).select(options);
+        if (!this.live || !selected.length || !selected[0]) { return; }
+        uri = selected[0];
+      }
+      const state = await fontLibrary(context.filesDir, action, uri, this.copySlot());
+      if (action !== 'list') { this.onFontsChanged(state.names); }
+      if (!this.live) { return; }
+      this.updateChoices(state.names);
+      this.copies = state.copies;
+      this.copyChoices = this.copies.map((face: ImportedFace): SelectOption => {
+        return { value: face.name || `无效副本 ${face.slot + 1}` };
+      });
+      if (state.added) { this.font = state.added; }
+      const match = this.copies.findIndex((face: ImportedFace) => face.name === this.font);
+      this.copyIndex = Math.max(0, match);
+      if (action === 'remove') { this.fontNote = '已移除应用内副本，原件和字幕样式不变'; }
+      if (state.added) { this.fontNote = '已保存副本，点“应用修改”更新样式'; }
+      this.repaint();
+    } catch (e) {
+      if (this.live) { this.error = (e as Error).message || '字体操作失败，请重试'; }
+    } finally {
+      if (this.live) { this.fontBusy = false; }
+    }
+  }
+
+  private updateChoices(names: string[]): void {
+    this.choices = names.map((name: string): SelectOption => { return { value: name }; });
+  }
+
+  private copySlot(): number {
+    return this.copies.length ? this.copies[this.copyIndex].slot : -1;
+  }
+
   private displayFace(): string {
-    if (this.families.length === 0) { return '未检测到设备字体'; }
+    if (this.choices.length === 0) { return '未检测到设备字体'; }
     const name = this.font.trim().toLowerCase();
-    const match = this.families.find((face: string) => face.toLowerCase() === name);
-    return match ? `本机匹配：${match}` : `缺少指定字体，预览用 ${this.families[0]}，保留原字体名`;
+    const match = this.choices.find((face: SelectOption) => face.value.toString().toLowerCase() === name);
+    return match ? `本机匹配：${match.value}` : `缺少指定字体，预览用 ${this.choices[0].value}，保留原字体名`;
   }
 
   aboutToAppear(): void {
     this.live = true;
-    this.choices = this.families.map((name: string): SelectOption => { return { value: name }; });
+    this.updateChoices(this.families);
+    this.manageFonts();
     const style = this.core.getStyle(this.styleIndex);
     if (!style) { return; }
     this.name = style.name;
@@ -116,8 +173,8 @@ export struct StyleEditor {
   @Builder
   field(label: string, value: () => string, change: (value: string) => void) {
     Row() {
-      Text(label).width(152).fontColor('#AFBFD2').fontSize(13)
-      TextInput({ text: value() }).height(32).layoutWeight(1).backgroundColor('#101927').fontColor('#F0F5FB')
+      Text(label).width(152).fontColor(theme(this.light).muted).fontSize(13)
+      TextInput({ text: value() }).height(32).layoutWeight(1).backgroundColor(theme(this.light).base).fontColor(theme(this.light).text)
         .borderRadius(5).fontSize(14).onChange((v: string) => { change(v); this.repaint(); })
     }
     .width('100%')
@@ -126,31 +183,58 @@ export struct StyleEditor {
   build() {
     Scroll() {
     Column({ space: 7 }) {
-      Text('样式管理').fontWeight(FontWeight.Medium).fontColor(Color.White).fontSize(18)
+      Text('样式管理').fontWeight(FontWeight.Medium).fontColor(theme(this.light).text).fontSize(18)
       this.field('样式名', () => this.name, (v: string) => { this.name = v; })
       this.field('字体', () => this.font, (v: string) => { this.font = v; })
       Row({ space: 8 }) {
-        Text('设备字体').width(144).fontColor('#AFBFD2').fontSize(13)
+        Text('设备字体').width(144).fontColor(theme(this.light).muted).fontSize(13)
         Select(this.choices).value('选择本机字体').layoutWeight(1).height(34).font({ size: 14 })
-          .fontColor('#E8F0FA').backgroundColor('#283B52').onSelect((index: number) => {
-            if (index >= 0 && index < this.families.length) { this.font = this.families[index]; this.repaint(); }
+          .fontColor(theme(this.light).text).backgroundColor(theme(this.light).button).onSelect((index: number) => {
+            if (index >= 0 && index < this.choices.length) { this.font = this.choices[index].value.toString(); this.repaint(); }
           })
       }
-      Text(this.displayFace()).fontSize(12).fontColor('#EAC58E').maxLines(2)
+      Row({ space: 6 }) {
+        Button('导入字体').fontColor(theme(this.light).text).height(34).fontSize(13).backgroundColor(theme(this.light).button)
+          .onClick(() => this.manageFonts('add'))
+        if (this.copies.length > 0) {
+          Select(this.copyChoices).selected(this.copyIndex).value(this.copyChoices[this.copyIndex].value)
+            .layoutWeight(1).height(34).font({ size: 13 }).fontColor(theme(this.light).text).backgroundColor(theme(this.light).button)
+            .onSelect((i: number) => {
+              if (i < 0 || i >= this.copies.length) { return; }
+              this.confirmRemove = false;
+              this.copyIndex = i;
+              if (this.copies[i].name) { this.font = this.copies[i].name; this.repaint(); }
+            })
+          Button('移除').height(34).fontSize(13).fontColor(theme(this.light).error).backgroundColor(theme(this.light).button)
+            .onClick(() => { this.confirmRemove = true; })
+        } else {
+          Text('TTF / OTF · 单个 ≤ 32 MiB').fontSize(12).fontColor(theme(this.light).muted)
+        }
+      }.width('100%').enabled(!this.fontBusy)
+      if (this.confirmRemove && this.copies.length > 0) {
+        Row({ space: 6 }) {
+          Text(`移除「${this.copyChoices[this.copyIndex].value}」副本？`).fontSize(12).fontColor(theme(this.light).error).layoutWeight(1)
+          Button('保留').fontColor(theme(this.light).text).height(32).fontSize(13).backgroundColor(theme(this.light).button).onClick(() => { this.confirmRemove = false; })
+          Button('确认移除').height(32).fontSize(13).backgroundColor('#914635').onClick(() => this.manageFonts('remove'))
+        }
+      } else {
+        Text(this.fontBusy ? '正在读取字体…' : this.fontNote).fontSize(12).fontColor(theme(this.light).muted)
+      }
+      Text(this.displayFace()).fontSize(12).fontColor(theme(this.light).warning).maxLines(2)
       Stack() {
         if (this.sample !== null) {
           Image(this.sample).objectFit(ImageFit.Contain).width('100%').height(58)
         } else {
-          Text('字体预览').fontSize(12).fontColor('#8194AB')
+          Text('字体预览').fontSize(12).fontColor(theme(this.light).subtle)
         }
       }
-      .width('100%').height(58).backgroundColor('#101927').borderRadius(6)
+      .width('100%').height(58).backgroundColor(Color.Black).borderRadius(6)
       Row({ space: 8 }) {
-        Text('字形').width(144).fontColor('#AFBFD2').fontSize(13)
-        Button('粗体').height(29).fontSize(13).fontColor(this.heavy ? '#101927' : Color.White)
-          .backgroundColor(this.heavy ? '#44D5BD' : '#364860').onClick(() => { this.heavy = !this.heavy; this.repaint(); })
-        Button('斜体').height(29).fontSize(13).fontColor(this.slanted ? '#101927' : Color.White)
-          .backgroundColor(this.slanted ? '#44D5BD' : '#364860').onClick(() => { this.slanted = !this.slanted; this.repaint(); })
+        Text('字形').width(144).fontColor(theme(this.light).muted).fontSize(13)
+        Button('粗体').height(29).fontSize(13).fontColor(this.heavy ? theme(this.light).base : theme(this.light).text)
+          .backgroundColor(this.heavy ? theme(this.light).accent : theme(this.light).button).onClick(() => { this.heavy = !this.heavy; this.repaint(); })
+        Button('斜体').height(29).fontSize(13).fontColor(this.slanted ? theme(this.light).base : theme(this.light).text)
+          .backgroundColor(this.slanted ? theme(this.light).accent : theme(this.light).button).onClick(() => { this.slanted = !this.slanted; this.repaint(); })
         Blank()
       }
       this.field('字号  1–999', () => this.sizeValue, (v: string) => { this.sizeValue = v; })
@@ -158,15 +242,15 @@ export struct StyleEditor {
       this.field('描边  0–100', () => this.strokeValue, (v: string) => { this.strokeValue = v; })
       this.field('对齐  1–9（小键盘）', () => this.alignValue, (v: string) => { this.alignValue = v; })
       this.field('垂直边距', () => this.marginValue, (v: string) => { this.marginValue = v; })
-      Text(this.error || '修改影响所有使用此样式的字幕。改名后可另建样式。').fontSize(12).fontColor(this.error ? '#FFAC91' : '#9CAFCA')
+      Text(this.error || '修改影响所有使用此样式的字幕。改名后可另建样式。').fontSize(12).fontColor(this.error ? theme(this.light).error : theme(this.light).muted)
       Row({ space: 10 }) {
-        Button('取消').backgroundColor('#364860').onClick(() => this.onClose())
-        Button('另建样式').backgroundColor('#364860').onClick(() => this.apply(true))
-        Button('应用修改').backgroundColor('#44D5BD').fontColor('#071823').onClick(() => this.apply(false))
+        Button('取消').fontColor(theme(this.light).text).backgroundColor(theme(this.light).button).onClick(() => this.onClose())
+        Button('另建样式').fontColor(theme(this.light).text).backgroundColor(theme(this.light).button).onClick(() => this.apply(true))
+        Button('应用修改').backgroundColor(theme(this.light).accent).fontColor(theme(this.light).base).onClick(() => this.apply(false))
       }
     }
     .padding(18).width('100%')
     }
-    .width(480).constraintSize({ maxHeight: '94%', maxWidth: '94%' }).backgroundColor('#1C2939').borderRadius(12)
+    .width(480).constraintSize({ maxHeight: '94%', maxWidth: '94%' }).backgroundColor(theme(this.light).panel).borderRadius(12)
   }
 }

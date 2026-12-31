@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { convertSrtBytes } from './SrtImport';
+import { externalSubtitleName } from './ExternalOpen';
 
 export interface ImportedScript {
   path: string;
@@ -154,6 +155,16 @@ export class DocumentStore {
     } catch {
       throw new Error('无法选择字幕文件，请重新选择');
     }
+    return this.importUri(uri, name, false);
+  }
+
+  async importExternal(uri: string): Promise<ImportedScript> {
+    const name = externalSubtitleName(uri);
+    if (!name) { throw new Error('无效的字幕文件地址'); }
+    return this.importUri(uri, name, true);
+  }
+
+  private async importUri(uri: string, name: string, external: boolean): Promise<ImportedScript> {
     const suffix = name.slice(-4).toLowerCase();
     if (suffix !== '.ass' && suffix !== '.ssa' && suffix !== '.srt') { throw new Error('请选择 ASS、SSA 或 SRT 字幕'); }
     const key = util.generateRandomUUID();
@@ -162,10 +173,14 @@ export class DocumentStore {
     const cacheSuffix = suffix === '.ssa' ? '.ssa' : '.ass';
     const path = this.context.cacheDir + '/import-' + key + cacheSuffix;
     try {
+      // Want flags indicate intent, not authority. Only the OS can grant access;
+      // open the original URI read-only and never fall back to a decoded path.
       const source = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
       try {
-        const size = (await fileIo.stat(source.fd)).size;
-        if (suffix === '.srt' && size > MAX_IMPORT_BYTES) { throw new Error(TOO_LARGE); }
+        const stat = await fileIo.stat(source.fd);
+        const size = stat.size;
+        if (external && (!stat.isFile() || size <= 0)) { throw new Error('文件无效'); }
+        if ((external || suffix === '.srt') && size > MAX_IMPORT_BYTES) { throw new Error(TOO_LARGE); }
         await fileIo.copyFile(source.fd, path);
         if ((await fileIo.stat(path)).size !== size || (await fileIo.stat(source.fd)).size !== size) {
           throw new Error('文件长度发生变化');
