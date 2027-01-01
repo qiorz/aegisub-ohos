@@ -71,7 +71,7 @@ export async function buildBundle(filesDir: string, dir: string, input: BundleIn
     movie = await stageFile(input.video, dir + '/video' + suffix[0].toLowerCase(), false);
   }
   await saveText(dir + '/project.ass', portableAss(input.script, movie));
-  const report: string[] = ['幕刻 1.4.0 · 字幕工程', '', '用幕刻打开 project.ass。',
+  const report: string[] = ['幕刻 1.4.1 · 字幕工程', '', '用幕刻打开 project.ass。',
     movie ? `视频：${movie}，必要时通过“打开视频”重新关联。` : '未包含视频，请另行关联。',
     '字体按样式与行内字体名匹配。请先确认许可，再导入或分发字体。',
     '字幕中已有的内嵌附件保留在 ASS 中；不提取系统字体。', '', '字体名称 / 随包文件或状态'];

@@ -97,6 +97,7 @@ int32_t WaveJobStart(int fd, int duration_ms, int columns, std::string *error,
 
 // Worker only. Release after the last step or when cancelled.
 struct MediaKeyResult {
+	int32_t scanned_ms = 0; // Highest valid video PTS in this slice, not a seek target.
 	std::vector<int32_t> times;  // Incremental sync samples.
 	std::vector<int32_t> frames; // Full, sorted PTS only on confirmed EOS.
 	std::string codec;

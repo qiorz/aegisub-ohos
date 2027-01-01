@@ -1,3 +1,4 @@
+import { requestKeyFocus } from '../core/ShortcutKeys';
 import { theme } from '../core/Theme';
 import { NativeLine } from '../core/NativeTypes';
 import { stamp } from '../core/SubtitleText';
@@ -51,6 +52,8 @@ export struct SubtitleGrid {
   onPick: (index: number) => void = () => {};
   onEnter: () => void = () => {};
   onFocusGrid: () => void = () => {};
+  onBlurGrid: () => void = () => {};
+  onGridKey: (event: KeyEvent) => boolean = () => false;
   onContext: (action: string, index: number) => void = () => {};
 
   // Opening or dismissing a menu must not select a row or overwrite an invalid draft.
@@ -127,8 +130,12 @@ export struct SubtitleGrid {
             .backgroundColor((this.multi ? this.picked.includes(index) : this.active === index) ? theme(this.light).selection : (index % 2 === 0 ? theme(this.light).even : theme(this.light).odd))
           }
           .gesture(GestureGroup(GestureMode.Exclusive,
-            LongPressGesture({ duration: 450 }).onAction(() => { this.lastTap = -1; this.onFocusGrid(); this.onHold(index); }),
+            LongPressGesture({ duration: 450 }).onAction(() => {
+              requestKeyFocus(this.getUIContext(), 'grid');
+              this.lastTap = -1; this.onFocusGrid(); this.onHold(index);
+            }),
             TapGesture().onAction((event: GestureEvent) => {
+              requestKeyFocus(this.getUIContext(), 'grid');
               this.onFocusGrid();
               if (event.getModifierKeyState && event.getModifierKeyState(['Shift'])) { this.onRange(index); }
               else {
@@ -143,7 +150,10 @@ export struct SubtitleGrid {
           .bindContextMenu(() => { this.rowMenu(index, line); }, ResponseType.RightClick)
         }, (line: NativeLine, index: number) => this.rows.key(index))
       }
-      .id('grid').focusable(true).onFocus(() => this.onFocusGrid()).width('100%').layoutWeight(1).cachedCount(5)
+      .id('grid').focusable(true).defaultFocus(true).focusOnTouch(true)
+      .onFocus(() => this.onFocusGrid()).onBlur(() => this.onBlurGrid())
+      .onKeyPreIme((event: KeyEvent) => this.onGridKey(event))
+      .width('100%').layoutWeight(1).cachedCount(5)
     }
     .width('100%').height('100%').backgroundColor(theme(this.light).base)
   }

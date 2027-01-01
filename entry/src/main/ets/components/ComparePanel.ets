@@ -91,6 +91,7 @@ export struct ComparePanel {
 
 @Component
 export struct CompareHost {
+  onPanelFocus: (focused: boolean) => void = () => {};
   @Prop @Watch('selectFile') request: number = 0;
   @State private embedded: number = 0;
   @State private leftSide: boolean = false;
@@ -105,6 +106,7 @@ export struct CompareHost {
   }
 
   private clearPanel(): void {
+    this.onPanelFocus(false);
     this.embedded = 0;
     this.doc = { name: '', cues: [] };
   }
@@ -153,6 +155,11 @@ export struct CompareHost {
     .width('44%').constraintSize({ minWidth: 208, maxWidth: 640 }).height('84%')
     .position({ x: this.leftSide ? '0%' : '100%', y: '8%' })
     .translate({ x: this.leftSide ? '0%' : '-100%' })
+    // Focus belongs on the native host. Modifiers on CompareHost itself create a
+    // hit-testable wrapper across the editor even when the panel is closed.
+    .visibility(this.embedded > 0 ? Visibility.Visible : Visibility.None)
     .hitTestBehavior(this.embedded > 0 ? HitTestMode.Default : HitTestMode.None)
+    .onFocus(() => this.onPanelFocus(true))
+    .onBlur(() => this.onPanelFocus(false))
   }
 }

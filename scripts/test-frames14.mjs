@@ -94,6 +94,7 @@ test('native PTS scan: B frames across batches, metadata, incomplete input, limi
     '  packets.insert(packets.end(),{{33000,10,0},{41000,10,0},eos});',
     '  a={}; assert(MediaKeyStep(id,a) && !a.done && a.frames.empty());',
     '  assert(MediaKeyStep(id,b) && b.done && b.frames.size()==8193 && b.frames[1]==33 && b.frames[2]==41);',
+    '  assert(a.scanned_ms==8191*41 && b.scanned_ms==41);',
     '  id=MediaKeyStart(0,3); pos=0; packets={{0,10,2},{41000,10,0}}; a={};',
     '  assert(MediaKeyStep(id,a) && a.done && a.frames.empty() && a.times.size()==1);',
     '  id=MediaKeyStart(0,3); pos=0; scanner->frames.resize(1048576); packets={{33000,10,2},eos}; a={};',

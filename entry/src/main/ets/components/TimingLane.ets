@@ -1,3 +1,4 @@
+import { requestKeyFocus } from '../core/ShortcutKeys';
 import { KeyCode } from '@kit.InputKit';
 import { DragPart, DragPreview, TimingRow, dragPart, overlaps, previewDrag, rowShift } from '../core/TimingDrag';
 
@@ -139,6 +140,7 @@ export struct TimingLane {
     if (this.w <= 0 || (this.down && this.finger)) { return; }
     if (e.action === MouseAction.Press) {
       if (this.down) { this.reset(); return; }
+      requestKeyFocus(this.getUIContext(), 'timingWave');
       if (e.button === MouseButton.Left) { this.begin(e.x, e.y, false); }
       else if (e.y <= 20 || e.button === MouseButton.Middle || this.laneMulti) { this.onSeek(this.time(e.x)); }
       else if (e.button === MouseButton.Right) { this.onMouseMark(this.time(e.x), false); }
@@ -156,7 +158,10 @@ export struct TimingLane {
       return;
     }
     const point = e.changedTouches[0];
-    if (e.type === TouchType.Down) { this.begin(point.x, point.y, true); }
+    if (e.type === TouchType.Down) {
+      requestKeyFocus(this.getUIContext(), 'timingWave');
+      this.begin(point.x, point.y, true);
+    }
     else if (this.finger && e.type === TouchType.Move) { this.advance(point.x, point.y, false); }
     else if (this.finger && e.type === TouchType.Up) { this.finish(point.x, point.y, false); }
   }
@@ -240,7 +245,7 @@ export struct TimingLane {
   build() {
     Stack({ alignContent: Alignment.TopEnd }) {
       Canvas(this.ctx)
-        .width('100%').height('100%').focusable(true).focusOnTouch(true)
+        .width('100%').height('100%').hitTestBehavior(HitTestMode.None)
         .onReady(() => {
           this.w = this.ctx.width;
           this.h = this.ctx.height;
@@ -251,11 +256,16 @@ export struct TimingLane {
           this.h = Number(area.height);
           this.reset();
         })
+      // Canvas draws the lane but cannot reliably take keyboard focus. Keep pointer
+      // coordinates and keyboard navigation on the same full-size interaction layer.
+      Text('').id('timingWave').width('100%').height('100%')
+        .accessibilityText('字幕波形').focusable(true).focusOnTouch(true)
         .onTouch((e: TouchEvent) => this.touch(e))
         .onMouse((e: MouseEvent) => this.mouse(e))
         .onHover((over: boolean) => { if (!over && this.down && !this.finger) { this.reset(); } })
         .onFocus(() => this.onFocusWave())
         .onBlur(() => this.reset())
+        .onKeyPreIme((e: KeyEvent) => this.keyboard(e))
         .onKeyEvent((e: KeyEvent) => this.keyboard(e))
       if (!this.dragging) {
         Text(this.bypass ? '暂停吸附 ▾' : this.neighborSnap || this.cursorSnap || this.keySnap ? '吸附 ▾' : '自由 ▾')

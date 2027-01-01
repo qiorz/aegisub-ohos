@@ -1,4 +1,4 @@
-# 幕刻 1.4.0：对应源码与静态重链接
+# 幕刻 1.4.1：对应源码与静态重链接
 
 项目：[qiorz/aegisub-ohos](https://github.com/qiorz/aegisub-ohos)。版权清单见 [NOTICE](../NOTICE)，许可全文见 [应用内文本](../entry/src/main/resources/rawfile/licenses.txt)。代码许可不适用于示例视频。
 

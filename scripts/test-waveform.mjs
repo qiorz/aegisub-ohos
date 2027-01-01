@@ -26,7 +26,7 @@ const deckCode = [
   'export const pending = [];',
   'export const control = { cacheRead: null, nextJob: 1, onAdvance: null };',
   'const taskpool = { Task: class { constructor(fn, ...args) { this.fn = fn; this.args = args; } } };',
-  'const waves = { execute: task => new Promise((resolve, reject) => {',
+  'const analysis = { execute: task => new Promise((resolve, reject) => {',
   '  if (task.fn === startWave) calls.starts.push({ path: task.args[0], duration: task.args[1], columns: task.args[2] });',
   '  if (task.fn === advanceWave) calls.steps.push({ job: task.args[0], budget: task.args[1] });',
   '  pending.push({ task, resolve, reject });',
@@ -276,6 +276,7 @@ test('MediaDeck decodes incrementally, paints partial progress and rejects malfo
   badStep.resolve({ done: false, cancelled: false, columns: 1, peaks: new Float32Array(3) });
   await badRun;
   assert.equal(bad.status, '无波形 · 仅时间轴');
+  assert.equal(bad.audioProgress,-1);
   assert.ok(calls.cancels.includes(51));
   assert.equal(bad.peaks.length, 0);
 
@@ -360,6 +361,7 @@ test('cache hit skips decoding; decoded result writes with the pre-decode epoch'
   assert.equal(calls.starts.length, 0);
   assert.equal(hit.peaks, cached);
   assert.equal(hit.status, '音频波形');
+  assert.equal(hit.audioProgress,-1);
   await hitRun;
 
   // Cache miss: decode, then write with the epoch captured before decoding even if
@@ -382,6 +384,17 @@ test('cache hit skips decoding; decoded result writes with the pre-decode epoch'
   assert.equal(calls.cacheWrites[0].epoch, 7, 'write carries the epoch from before the decode');
   assert.equal(calls.cacheWrites[0].peaks.length, 2000);
   assert.equal(calls.cacheWrites[0].key, '0123456789abcdef');
+});
+
+test('long decode: progress is real, asynchronous and independent of off-screen redraws', async t => {
+  reset();let now=10000, paints=0; t.mock.method(Date,"now",()=>now);
+  const d=makeDeck({duration:60000,span:1000,paint(){paints++;}});const run=d.envelope(1);
+  assert.equal(d.audioProgress,0);nextTask().resolve(3);await flush();
+  for(const expected of [20,40,60,80,99]){
+    now+=500;nextTask().resolve({done:false,peaks:new Float32Array(6000)});await flush();
+    assert.equal(d.audioProgress,expected);assert.equal(paints,2);
+  }
+  nextTask().resolve({done:true});await run;assert.equal(d.audioProgress,-1);assert.equal(paints,3);
 });
 
 test('disconnect cancels the active job and clears peaks', () => {

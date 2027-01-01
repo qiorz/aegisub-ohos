@@ -1,7 +1,7 @@
 import { theme } from '../core/Theme';
 import { common } from '@kit.AbilityKit';
 import { Shortcut, chord, decodeShortcuts, defaultShortcuts, encodeShortcuts, shortcutError, shortcutKeys } from '../core/Shortcuts';
-import { eventChord, saveShortcuts } from '../core/ShortcutKeys';
+import { requestKeyFocus, eventChord, saveShortcuts } from '../core/ShortcutKeys';
 
 @Component
 export struct ShortcutPanel {
@@ -28,7 +28,7 @@ export struct ShortcutPanel {
     this.ctrl = false;
     this.alt = false;
     this.shift = false;
-    if (this.recording) { this.getUIContext().getFocusController().requestFocus('shortcutCapture'); }
+    if (this.recording) { requestKeyFocus(this.getUIContext(), 'shortcutCapture'); }
   }
 
   private change(id: string, key: string): void {
@@ -67,11 +67,18 @@ export struct ShortcutPanel {
     this.onClose();
   }
 
+  private highlighted(label: string, active: boolean): boolean {
+    if (label === 'Ctrl') { return this.ctrl; }
+    if (label === 'Alt') { return this.alt; }
+    if (label === 'Shift') { return this.shift; }
+    return active;
+  }
+
   @Builder
   control(label: string, execute: () => void, primary: boolean = false) {
     Button(label, { type: ButtonType.Normal }).height(34).borderRadius(6).fontSize(13)
-      .padding({ left: 10, right: 10 }).fontColor(primary ? theme(this.light).base : theme(this.light).text)
-      .backgroundColor(primary ? theme(this.light).accent : theme(this.light).button).onClick(execute)
+      .padding({ left: 10, right: 10 }).fontColor(this.highlighted(label, primary) ? theme(this.light).base : theme(this.light).text)
+      .backgroundColor(this.highlighted(label, primary) ? theme(this.light).accent : theme(this.light).button).onClick(execute)
   }
 
   build() {
@@ -105,8 +112,11 @@ export struct ShortcutPanel {
                 Text(item.title).fontSize(14).fontColor(theme(this.light).text)
                 Text(item.grid ? '字幕网格' : '全局').fontSize(11).fontColor(theme(this.light).subtle)
               }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              this.control(this.recording === item.id ? '取消录入' : (item.key || '未绑定'),
-                () => this.record(item.id), this.recording === item.id)
+              if (this.recording === item.id) {
+                this.control('取消录入', () => this.record(''), true)
+              } else {
+                this.control(item.key || '未绑定', () => this.record(item.id))
+              }
               this.control('清除', () => this.change(item.id, ''))
             }.width('100%').padding(6).backgroundColor(theme(this.light).odd).borderRadius(6)
           }
@@ -124,6 +134,8 @@ export struct ShortcutPanel {
     }
     .width('94%').height('90%').constraintSize({ maxWidth: 540, maxHeight: 680 })
     .padding(14).borderRadius(12).backgroundColor(theme(this.light).panel).enabled(!this.saving)
-    .onKeyEventDispatch((event: KeyEvent) => this.capture(event))
+    .onAppear(() => { requestKeyFocus(this.getUIContext(), 'shortcutCapture'); })
+    .onKeyPreIme((event: KeyEvent) => this.capture(event))
+    .onKeyEvent((event: KeyEvent) => this.capture(event))
   }
 }

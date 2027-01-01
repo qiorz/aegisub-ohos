@@ -6,7 +6,9 @@ import { stripTypeScriptTypes } from 'node:module';
 
 const read = name => readFileSync(new URL(`../entry/src/main/ets/${name}.ets`, import.meta.url), 'utf8');
 const lane = read('components/TimingLane');
+const focus = read('core/ShortcutKeys').split('export function requestKeyFocus')[1].split('function keyName')[0];
 const code = [read('core/MediaAnalysis'), read('core/SubtitleText').match(/export const LAST_ASS_MS[^;]*;/)[0],
+  'function requestKeyFocus' + focus,
   read('core/TimingDrag').replace(/^import .*$/gm, ''),
   'const MouseAction = { Press: 1, Move: 2, Release: 3 }, MouseButton = { Left: 1, Right: 2, Middle: 3 };',
   'const SourceType = { TouchScreen: 1 }, TouchType = { Down: 0, Move: 1, Up: 2, Cancel: 3 };',
@@ -76,6 +78,7 @@ function makeLane() {
   const log = [];
   const record = kind => (...args) => log.push([kind, ...args]);
   const ui = Object.assign(new TimingLane(), { w: 400, h: 96, startMs: 1000, endMs: 2000, duration: 4000,
+    getUIContext: () => ({ getFocusController: () => ({requestFocus: id => { ui.focusTarget = id; }}) }),
     laneId: 1, span: 4000, laneRows: [row(2, 2500, 3000)], cursorMs: 1450,
     onSeek: record('seek'), onDragMark: record('drag'), onMouseMark: record('mark'), onLaneSelect: record('select') });
   const mouse = (action, x, y = 45, button = 1, alt = false) => ui.mouse({ action, x, y, button, getModifierKeyState: () => alt });
@@ -94,6 +97,7 @@ test('stationary mouse left/right, ruler, middle, touch and neighbour keep disti
 test('preview is transient, release commits once, Alt and one-shot bypass work', () => {
   const { mouse, touch, log, ui } = makeLane();
   mouse(1, 150); mouse(2, 175); mouse(2, 197);
+  assert.equal(ui.focusTarget,'timingWave');
   assert.equal(ui.preview.start, 1450);
   assert.deepEqual(log, []);
   mouse(3, 197); mouse(3, 197);
@@ -103,6 +107,15 @@ test('preview is transient, release commits once, Alt and one-shot bypass work',
   touch(0, 200); touch(2, 248);
   assert.deepEqual(log, [['drag', 1450, 2450, true], ['drag', 1470, 2000, false],
     ['drag', 1000, 2480, false], ['drag', 1000, 2500, false]]);
+});
+
+test('waveform touch and mouse focus the keyboard layer rather than the drawing canvas', () => {
+  const surface = lane.slice(lane.indexOf("Text('').id('timingWave')"),lane.indexOf('      if (!this.dragging) {',lane.indexOf('  build() {')));
+  assert.ok(surface.includes('.focusable(true)') && surface.includes('.onKeyPreIme('));
+  assert.ok(surface.includes('.onTouch(') && surface.includes('.onMouse('));
+  const { ui, touch, mouse } = makeLane();
+  touch(0, 130); assert.equal(ui.focusTarget,'timingWave'); touch(3, 130);
+  ui.focusTarget='';mouse(1, 120, 15, 2);assert.equal(ui.focusTarget,'timingWave');
 });
 
 test('cancel, Escape, vertical exit, stale release and zero delta never mutate', () => {

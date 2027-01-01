@@ -1,4 +1,4 @@
-幕刻 1.4.0 · io.github.qiorz.muke · qiorz
+幕刻 1.4.1 · io.github.qiorz.muke · qiorz
 自有代码采用 BSD-3-Clause；第三方代码与素材分别遵循下列许可。幕刻不是 Aegisub 官方产品。
 项目与对应版本源码：https://github.com/qiorz/aegisub-ohos
 静态链接 GNU FriBidi 1.0.17（LGPL-2.1-or-later）。允许为自用而修改本作品，并为调试这些修改进行逆向工程。可用完整对应源码替换该库并重新链接，详见源码 docs/OPEN-SOURCE.md。

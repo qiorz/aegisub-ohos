@@ -53,7 +53,7 @@ test('100 continuous cues update exactly 100 rows without seeking, reloading or 
   assert.equal(history.length,100); assert.equal(app.sequence,0);
   assert.deepEqual(events,Array.from({length:100},(_,i)=>i));
   app.mark(99990,100000,true); assert.equal(app.current,100);
-  app.toggleContinuous(); app.commit(true); assert.equal(app.command,"seek:101000:1");
+  app.toggleContinuous(); app.commit(true); assert.equal(app.command,"row:101000:1");
 });
 test('a pointer drop is one edit; unchanged, inverted and out-of-file drops do not publish',()=>{
   const {app,history,data}=setup(3);

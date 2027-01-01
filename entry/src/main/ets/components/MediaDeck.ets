@@ -18,8 +18,9 @@ import { NativeKeyStep, NativeWaveStep } from '../core/NativeTypes';
 import { firstKey, KeyIndex, keyTime, spectrumPixels } from '../core/MediaAnalysis';
 import { WaveCache, waveCacheKey, waveSourceIdentity } from '../core/MediaFiles';
 
-const waves = new taskpool.SequenceRunner();
-const keyWorkers = new taskpool.SequenceRunner();
+// Audio and video read the same file. Interleave short low-priority slices
+// instead of running two demuxers at full speed alongside preview and playback.
+const analysis = new taskpool.SequenceRunner(taskpool.Priority.LOW);
 
 interface AudioChoice {
   id: number;
@@ -54,7 +55,7 @@ export struct MediaDeck {
   @Prop laneRows: TimingRow[] = [];
   @Prop @Watch('rowChanged') laneId: number = -1;
   @Prop laneMulti: boolean = false;
-  @Prop @Watch('paint') editable: boolean = true;
+  @Prop @Watch('queuePaint') editable: boolean = true;
   @Prop continuous: boolean = false;
   onDragMark: (start: number, end: number, move: boolean, duration?: number) => void = () => {};
   onLaneSelect: (id: number) => void = () => {};
@@ -66,6 +67,12 @@ export struct MediaDeck {
   @State private duration: number = 0;
   @State private running: boolean = false;
   @State private status: string = '';
+  @State private opening: boolean = false;
+  // Negative means inactive; 100% is reserved for a confirmed end of stream.
+  @State private audioProgress: number = -1;
+  @State private videoProgress: number = -1;
+  private rowTimer: number = -1;
+  private waveTimer: number = -1;
   @State private captionMap: image.PixelMap | null = null;
   @State private ratio: number = 16 / 9;
   @State private boxW: number = 0;
@@ -147,6 +154,13 @@ export struct MediaDeck {
   }
 
   private disconnect(): void {
+    clearTimeout(this.rowTimer);
+    clearTimeout(this.waveTimer);
+    this.rowTimer = -1;
+    this.waveTimer = -1;
+    this.opening = false;
+    this.audioProgress = -1;
+    this.videoProgress = -1;
     this.generation++;
     clearTimeout(this.speedTimer);
     this.speedTimer = -1;
@@ -219,6 +233,7 @@ export struct MediaDeck {
     this.duration = 0;
     this.ratio = 16 / 9;
     this.status = this.source ? '加载媒体…' : '字幕预览';
+    this.opening = !!this.source;
     this.left = 0;
     this.span = 12000;
     this.invalidateFrame();
@@ -383,11 +398,12 @@ export struct MediaDeck {
       if (id === this.generation) { this.status = '无法读取媒体轨道'; }
     } finally {
       // Delay the initial seek/play until the selected track has been restored.
-      if (id === this.generation) { this.ready = true; this.pump(); }
+      if (id === this.generation) { this.opening = false; this.ready = true; this.pump(); }
     }
   }
 
   private resetAnalysis(): void {
+    this.audioProgress = -1;
     this.waveRevision++;
     this.quiet = undefined;
     this.pendingWave = -1;
@@ -484,16 +500,25 @@ export struct MediaDeck {
     const index = new KeyIndex();
     let job = 0;
     let lastPaint = 0;
+    let scanned = 0;
+    let lastUpdate = 0;
+    this.videoProgress = 0;
     let complete = true;
     this.keyPartial = true;
     this.keyStatus = '正在读取关键帧…';
     try {
       do {
-        const part = await keyWorkers.execute(new taskpool.Task(indexKeys, this.source, track, job)) as NativeKeyStep;
+        const part = await analysis.execute(new taskpool.Task(indexKeys, this.source, track, job)) as NativeKeyStep;
         job = part.job;
         if (id !== this.generation) { return; }
         complete = complete && index.append(part.times, this.duration);
-        this.keyStatus = '正在读取关键帧 · ' + index.count;
+        scanned = Math.max(scanned, part.scannedMs || 0);
+        const now = Date.now();
+        if (job && now - lastUpdate >= 180) {
+          lastUpdate = now;
+          this.videoProgress = Math.min(99, Math.floor(100 * scanned / this.duration));
+          this.keyStatus = '正在读取关键帧 · ' + index.count;
+        }
         if (!job) {
           if (part.frames && part.frames.length >= 2 && part.frames[0] >= 0 &&
             part.frames[part.frames.length - 1] < this.duration) {
@@ -529,8 +554,9 @@ export struct MediaDeck {
         this.paint();
       }
     } finally {
+      if (id === this.generation) { this.videoProgress = -1; }
       if (job > 0) {
-        try { await keyWorkers.execute(new taskpool.Task(releaseKeys, job)); } catch {}
+        try { await analysis.execute(new taskpool.Task(releaseKeys, job)); } catch {}
       }
     }
   }
@@ -568,6 +594,7 @@ export struct MediaDeck {
       return;
     }
     // A synchronous codec call cannot be preempted. Queue only the newest switch.
+    this.audioProgress = 0;
     if (this.waveBusy) { this.pendingWave = id; return; }
     this.waveBusy = true;
     const source = this.source;
@@ -615,7 +642,7 @@ export struct MediaDeck {
       }
       const request = audio >= 0 || withSpectrum ? new taskpool.Task(startWave, source, duration, total, audio, withSpectrum) :
         new taskpool.Task(startWave, source, duration, total);
-      job = await waves.execute(request) as number;
+      job = await analysis.execute(request) as number;
       if (id !== this.generation || revision !== this.waveRevision) {
         return; // finally releases the idle job on a worker.
       }
@@ -623,8 +650,10 @@ export struct MediaDeck {
       this.waveJob = job;
       let filled = 0;
       let percent = -1;
+      let lastUpdate = 0;
+      let lastPainted = 0;
       while (true) {
-        const step = await waves.execute(new taskpool.Task(advanceWave, job, WAVE_STEP_BUDGET_MS)) as NativeWaveStep;
+        const step = await analysis.execute(new taskpool.Task(advanceWave, job, WAVE_STEP_BUDGET_MS)) as NativeWaveStep;
         if (id !== this.generation || revision !== this.waveRevision) {
           return; // finally drains the old job, even if it finished between steps.
         }
@@ -645,12 +674,18 @@ export struct MediaDeck {
           this.peakFilled = filled;
           const next = Math.floor(filled * 100 / total);
           const now = Date.now();
-          // A full-film overview scans every column; repainting on a 1 s cadence
-          // keeps progress visible without spending the UI thread on every 500 ms step.
-          if (next !== percent && (now - this.wavePaintAt >= 1000 || next >= 100)) {
-            percent = next;
-            this.wavePaintAt = now;
+          if (next !== percent && now - lastUpdate >= 180) {
+            lastUpdate = now;
+            percent = Math.min(99, next);
+            this.audioProgress = percent;
             this.status = (withSpectrum ? '生成频谱 ' : '生成波形 ') + percent + '%';
+          }
+          // The progress meter is cheap. Rebuild the canvas only if new data
+          // intersects the viewport, not for the rest of a feature-length film.
+          if (!step.done && now - this.wavePaintAt >= 400 && filled * duration >= this.left * total &&
+            lastPainted * duration < (this.left + this.span) * total) {
+            lastPainted = filled;
+            this.wavePaintAt = now;
             this.paint();
           }
         }
@@ -698,6 +733,7 @@ export struct MediaDeck {
         if (this.waveJob === job) { this.waveJob = 0; }
         await disposeWave(job);
       }
+      if (id === this.generation && revision === this.waveRevision) { this.audioProgress = -1; }
       this.waveBusy = false;
       const next = this.pendingWave;
       this.pendingWave = -1;
@@ -733,6 +769,7 @@ export struct MediaDeck {
         this.pending = true;
         await p.pause();
       } else if (this.target >= 0) {
+        if (this.rowTimer !== -1) { return; }
         const to = Math.min(this.duration - 1, this.target);
         this.target = -1;
         this.seeking = true;
@@ -784,7 +821,7 @@ export struct MediaDeck {
   }
 
   private rowChanged(): void {
-    if (this.active) { this.stopPreview(); this.paint(); }
+    if (this.active) { this.stopPreview(); this.queuePaint(); }
   }
 
   private setSpeed(rate: number): void {
@@ -843,9 +880,21 @@ export struct MediaDeck {
       return;
     }
     if (['keyPrev', 'keyNext', 'keyIn', 'keyOut'].includes(action)) { this.keyAction(action); return; }
-    if (action === 'seek' || action === 'seekKey' || action === 'seekFrame' || action === 'stop') {
+    if (action === 'row' || action === 'seek' || action === 'seekKey' || action === 'seekFrame' || action === 'stop') {
       const ms = action === 'stop' ? 0 : Math.round(Number(args[1]));
       if (!Number.isFinite(ms)) { return; }
+      clearTimeout(this.rowTimer);
+      this.rowTimer = -1;
+      if (action === 'row' && this.source && !this.failed) {
+        // Selection and the editor update immediately. Only the expensive exact
+        // video seek waits for the last row in a burst (including bilingual pairs).
+        if (this.ready && !this.running && !this.seeking && !this.pending && this.target < 0 &&
+          this.cursorMs === ms) { return; }
+        this.rowTimer = setTimeout(() => {
+          this.rowTimer = -1;
+          this.pump();
+        }, 85);
+      }
       this.running = false;
       this.until = -1;
       this.loopFrom = -1;
@@ -856,6 +905,8 @@ export struct MediaDeck {
       this.frameSeek = action === 'seekFrame' ? this.target : -1;
       if (!this.source || this.failed) { this.locate(this.target); }
     } else if (['line', 'play', 'loop', 'previewIn', 'previewOut'].includes(action)) {
+      clearTimeout(this.rowTimer);
+      this.rowTimer = -1;
       if (action === 'loop' && this.loopFrom >= 0) { this.stopPreview(); return; }
       this.keyAnchor = -1;
       this.keySeek = -1;
@@ -885,9 +936,11 @@ export struct MediaDeck {
 
   private locate(ms: number): void {
     this.cursorMs = ms;
-    if (ms < this.left || ms >= this.left + this.span) { this.center(ms); }
+    if (ms < this.left || ms >= this.left + this.span) {
+      this.center(ms);
+      this.queuePaint();
+    }
     this.onPosition(ms);
-    this.paint();
     this.scheduleFrame();
   }
 
@@ -897,7 +950,16 @@ export struct MediaDeck {
     if (!(this.continuous && this.running) && (this.startMs < this.left || this.startMs >= this.left + this.span)) {
       this.center(this.startMs);
     }
-    this.paint();
+    this.queuePaint();
+  }
+
+  // One row change updates laneId, start and end in the same UI turn.
+  private queuePaint(): void {
+    if (!this.active || this.waveTimer !== -1) { return; }
+    this.waveTimer = setTimeout(() => {
+      this.waveTimer = -1;
+      if (this.active) { this.paint(); }
+    }, 0);
   }
 
   private center(ms: number): void {
@@ -1018,6 +1080,7 @@ export struct MediaDeck {
   }
 
   private paint(): void {
+    if (this.waveTimer !== -1) { clearTimeout(this.waveTimer); this.waveTimer = -1; }
     const c = this.ctx;
     const w = this.waveW;
     const height = this.waveH;
@@ -1099,8 +1162,6 @@ export struct MediaDeck {
     c.fillStyle = '#FFA77C';
     c.fillRect(b - 2, 20, 2, h - 20);
     c.fillRect(b - 7, 20, 7, 6);
-    c.fillStyle = '#FFFFFF';
-    c.fillRect((this.cursorMs - this.left) * scale, 0, 1.5, h);
   }
 
   private mark(ms: number, start: boolean, key: boolean = false, atCursor: boolean = false): void {
@@ -1379,6 +1440,12 @@ export struct MediaDeck {
             })
             .onFocus(() => this.onFocusWave())
             .onKeyEvent((e: KeyEvent) => this.keyboard(e))
+          // Moving the playhead must not redraw every peak or rescan silence at 30 Hz.
+          if (this.cursorMs >= this.left && this.cursorMs < this.left + this.span) {
+            Rect().width(1.5).height('100%').fill(Color.White)
+              .position({ x: `${100 * (this.cursorMs - this.left) / this.span}%`, y: 0 })
+              .hitTestBehavior(HitTestMode.None)
+          }
           if (this.laneId >= 0 && this.editable) {
             TimingLane({
               laneRows: this.laneRows, laneId: this.laneId, laneMulti: this.laneMulti,
@@ -1395,10 +1462,31 @@ export struct MediaDeck {
 
         this.transport()
         Row({ space: 6 }) {
-          Text('I ' + stamp(this.startMs)).fontSize(11).fontColor(MINT).maxLines(1)
-          Text('O ' + stamp(this.endMs)).fontSize(11).fontColor('#FFA77C').maxLines(1)
-          Text(this.loopFrom >= 0 ? 'AB 循环 · ' + this.speed + '×' : this.status)
-            .fontSize(11).fontColor(this.loopFrom >= 0 ? MINT : DIM).maxLines(1).layoutWeight(1)
+          if (this.waveWidth >= 460 || (!this.opening && this.audioProgress < 0 && this.videoProgress < 0)) {
+            Text('I ' + stamp(this.startMs)).fontSize(11).fontColor(MINT).maxLines(1)
+            Text('O ' + stamp(this.endMs)).fontSize(11).fontColor('#FFA77C').maxLines(1)
+          }
+          if (this.opening || this.audioProgress >= 0 || this.videoProgress >= 0) {
+            if (this.opening) {
+              LoadingProgress().width(13).height(13).color(MINT)
+              Text('读取媒体信息…').fontSize(11).fontColor(DIM).maxLines(1)
+            } else {
+              if (this.audioProgress >= 0) {
+                Text((this.spectrumMode ? '频谱 ' : '波形 ') + this.audioProgress + '%')
+                  .id('audioAnalysisLabel').fontSize(11).fontColor(MINT).maxLines(1)
+                Progress({ value: this.audioProgress, total: 100, type: ProgressType.Linear })
+                  .id('audioAnalysisBar').layoutWeight(1).color(MINT).backgroundColor('#334655').style({ strokeWidth: 4 })
+              }
+              if (this.videoProgress >= 0) {
+                Text('帧索引 ' + this.videoProgress + '%').id('videoAnalysisLabel').fontSize(11).fontColor('#C097FF').maxLines(1)
+                Progress({ value: this.videoProgress, total: 100, type: ProgressType.Linear })
+                  .id('videoAnalysisBar').layoutWeight(1).color('#C097FF').backgroundColor('#334655').style({ strokeWidth: 4 })
+              }
+            }
+          } else {
+            Text(this.loopFrom >= 0 ? 'AB 循环 · ' + this.speed + '×' : this.status)
+              .fontSize(11).fontColor(this.loopFrom >= 0 ? MINT : DIM).maxLines(1).layoutWeight(1)
+          }
         }
         .width('100%').height(15)
       }

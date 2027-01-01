@@ -272,6 +272,7 @@ export interface NativeWaveStep {
 }
 
 export interface NativeKeyStep {
+  scannedMs: number;
   job: number;
   /** Sync PTS for this step only, in demux order. */
   times: Int32Array;

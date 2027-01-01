@@ -3,6 +3,12 @@ import { preferences } from '@kit.ArkData';
 import { KeyCode } from '@kit.InputKit';
 import { Shortcut, chord, decodeShortcuts, resolveShortcut } from './Shortcuts';
 
+// A panel may be detached between a pointer event and its focus request.
+export function requestKeyFocus(ui: UIContext, id: string): void {
+  try { ui.getFocusController().requestFocus(id); }
+  catch { /* Missing keyboard focus must not cancel the pointer gesture. */ }
+}
+
 function keyName(code: number): string {
   if (code >= KeyCode.KEYCODE_A && code <= KeyCode.KEYCODE_Z) {
     return String.fromCharCode(65 + code - KeyCode.KEYCODE_A);
@@ -38,9 +44,11 @@ function keyName(code: number): string {
 }
 
 export function eventChord(event: KeyEvent): string {
-  if (event.type !== KeyType.Down || event.metaKey || !event.getModifierKeyState) { return ''; }
+  if (event.type !== KeyType.Down || event.metaKey) { return ''; }
   const name = keyName(event.keyCode);
   if (!name) { return ''; }
+  // Some input sources omit modifier state. Never treat a modified letter as a bare grid command.
+  if (!event.getModifierKeyState) { return name === 'Esc' || /^F([1-9]|1[0-2])$/.test(name) ? name : ''; }
   return chord(name, event.getModifierKeyState(['Ctrl']), event.getModifierKeyState(['Alt']),
     event.getModifierKeyState(['Shift']));
 }

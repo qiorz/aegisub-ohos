@@ -1474,11 +1474,12 @@ int32_t MediaKeyStart(int fd, int track) {
 
 // Caller holds key_mutex. Keep sync samples separate from the optional PTS batch.
 static bool MediaKeyStep(int32_t id, std::vector<int32_t> &times, bool &done,
-                         std::vector<int32_t> *batch = nullptr, uint32_t skip_flags = 0, bool *eos = nullptr) {
+                         std::vector<int32_t> *batch = nullptr, uint32_t skip_flags = 0, bool *eos = nullptr,
+                         int32_t *scanned_ms = nullptr) {
 	if (!scanner || key_id != id) return false;
 	auto &job = *scanner;
 	using Clock = std::chrono::steady_clock;
-	const auto until = Clock::now() + std::chrono::milliseconds(250);
+	const auto until = Clock::now() + std::chrono::milliseconds(90);
 	do {
 		if (++job.samples > 8000000) return false;
 		auto rc = OH_AVDemuxer_ReadSampleBuffer(job.demuxer.p, job.track, job.buffer.get());
@@ -1500,6 +1501,7 @@ static bool MediaKeyStep(int32_t id, std::vector<int32_t> &times, bool &done,
 			continue;
 		const auto ms = static_cast<int32_t>((attr.pts + 500) / 1000);
 		if (batch) batch->push_back(ms);
+		if (scanned_ms) *scanned_ms = std::max(*scanned_ms, ms);
 		if (attr.flags & AVCODEC_BUFFER_FLAGS_SYNC_FRAME) times.push_back(ms);
 	} while (times.size() < 8192 && (!batch || batch->size() < 8192) && Clock::now() < until);
 	return true;
@@ -1518,7 +1520,7 @@ bool MediaKeyStep(int32_t id, MediaKeyResult &result) {
 	                          AVCODEC_BUFFER_FLAGS_INCOMPLETE_FRAME;
 	std::vector<int32_t> batch;
 	bool eos = false;
-	if (!MediaKeyStep(id, result.times, result.done, job.frame_limit ? nullptr : &batch, skip, &eos)) return false;
+	if (!MediaKeyStep(id, result.times, result.done, job.frame_limit ? nullptr : &batch, skip, &eos, &result.scanned_ms)) return false;
 
 	// At most 4 MiB of timestamps. Continue the sync index even after overflow.
 	auto &pts = job.frames;

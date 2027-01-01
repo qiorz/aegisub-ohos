@@ -29,6 +29,7 @@ const code = [
   'const taskpool = { Task: class { constructor(fn, ...args) { this.fn = fn; this.args = args; } } };',
   'const waves = { execute(task) { return new Promise(resolve => jobs.push({ task, resolve })); } };',
   'const keyWorkers = { execute(task) { return new Promise(resolve => keys.push({ task, resolve })); } };',
+  'const analysis = {execute(task) {return (task.fn===indexKeys || task.fn===releaseKeys ? keyWorkers : waves).execute(task);}};',
   'async function waveSourceIdentity() { return {size:5, mtime:1}; }',
   'function waveCacheKey(source) { return source; }',
   'class WaveCache { static epoch=9; async read(key) { reads.push(key); return null; }',
@@ -97,6 +98,15 @@ test('invalid spectrum block releases decoder and never commits the corrupt resu
   M.jobs.shift().resolve({done:true,peaks:new Float32Array(2000),spectrum:new Uint8Array(33)});
   await run; assert.ok(M.cancels.includes(60)); assert.equal(d.spectrum.length,0);
   assert.equal(d.spectrumMode,false); assert.equal(M.writes.length,before);
+});
+
+test('video progress tracks the furthest decoded PTS, not keyframe counts, and retires on completion',async()=>{
+  const d=makeDeck('film');const run=d.scanKeys(1,5);
+  M.keys.shift().resolve({job:12,scannedMs:640,times:Int32Array.of(0)});await flush();
+  assert.equal(d.videoProgress,64);
+  M.keys.shift().resolve({job:12,scannedMs:420,times:Int32Array.of(260)});await flush();
+  assert.equal(d.videoProgress,64);
+  M.keys.shift().resolve({job:0,times:Int32Array.of(740)});await run;assert.equal(d.videoProgress,-1);
 });
 
 test('partial index allows early navigation without falsely snapping unscanned regions',async () => {

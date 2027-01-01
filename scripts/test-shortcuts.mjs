@@ -119,3 +119,81 @@ test('持久化、热切换、失败回滚与重新加载', async () => {
   assert.equal(loadShortcuts(db), config);
   assert.equal(loadShortcuts(null), '');
 });
+
+test('缺少修饰键查询时仍可使用功能键，但不猜测普通按键', () => {
+  assert.equal(eventChord({type:0,keyCode:2093}),'F4');
+  assert.equal(eventChord({type:0,keyCode:2070}),'Esc');
+  assert.equal(eventChord({type:0,keyCode:2035}),'');
+  assert.doesNotThrow(()=>api.requestKeyFocus({getFocusController(){throw Error('detached');}},'grid'));
+});
+
+// Execute the page handler, not just the chord resolver. Model the two ArkUI phases.
+const page = read('pages/Index');
+test('关闭的对照面板不在字幕表上方生成拦截点击的外层容器',()=>{
+  const host=read('components/ComparePanel').split('export struct CompareHost {')[1];
+  assert.ok(host.includes('this.embedded > 0 ? Visibility.Visible : Visibility.None'));
+  assert.ok(host.includes('.onFocus(() => this.onPanelFocus(true))'));
+  assert.ok(host.includes('.onBlur(() => this.onPanelFocus(false))'));
+  const usage=page.slice(page.indexOf('      CompareHost({'),page.indexOf('      if (this.workspaceVisible) {',page.indexOf('      CompareHost({')));
+  assert.ok(usage.includes('onPanelFocus:'));
+  assert.ok(!usage.includes('.onFocus(') && !usage.includes('.onBlur('));
+});
+const method = page.slice(page.indexOf('  private keys('),page.indexOf('  private rowMenu('));
+const focusMethods = page.slice(page.indexOf('  private editorEnabled('),page.indexOf('  aboutToAppear('));
+const controller = 'export class Workbench { ' + focusMethods + method + ' }';
+const { Workbench } = await import('data:text/javascript;base64,' + Buffer.from(mock + '\n' + js + '\n' + stripTypeScriptTypes(controller)).toString('base64'));
+function route(props={}) {
+  const actions=[], w=Object.assign(new Workbench(),{ready:true,focusZone:'',shortcutConfig:'',multi:false,
+    dispatch(action){ actions.push(action);return true; }},props);
+  const send = (key,mods=[],native=false) => {
+    let stops=0; const e={...ev(key,mods),stopPropagation(){stops++;}};
+    const handled = w.keys(e,true) || (!native && w.keys(e));
+    assert.equal(stops,handled?1:0);return handled;
+  };
+  return {w,send,actions};
+}
+test('工作台父层获得焦点和关闭面板后，快捷键均只分发一次',()=>{
+  const {w,actions,send}=route();send(2093);send(2022,['Ctrl']);send(2072);
+  for(const key of ['shortcutsVisible','workspaceVisible','editingStyle','aboutVisible','busy','tool','compareFocused']){
+    w[key]=true; assert.equal(send(2093),false);w[key]=false;
+  }
+  send(2093);assert.deepEqual(actions,['continuous','find','continuous']);
+  const root=page.slice(page.indexOf('  build() {'),page.indexOf('  workbench() {'));
+  assert.ok(root.includes('.onKeyPreIme((event: KeyEvent) => this.keys(event, true))'));
+  assert.ok(root.includes('.onKeyEvent((event: KeyEvent) => this.keys(event))'));
+  assert.ok(page.includes('.onAppear(() => this.resumeWorkbench())'));
+});
+test('冷启动和关闭面板：等启用后再聚焦一次，绘制前切换输入框或弹层则不抢焦点',()=>{
+  const frames=new Set(), targets=[];
+  const observer={
+    on(name,cb){assert.equal(name,'willDraw');frames.add(cb);},
+    off(name,cb){assert.equal(name,'willDraw');frames.delete(cb);}
+  };
+  const ui={getUIObserver:()=>observer,getFocusController:()=>({requestFocus:id=>targets.push(id)})};
+  const {w}=route({mounted:true,getUIContext:()=>ui,busy:'loading'});
+  const draw=()=>{for(const cb of [...frames])cb();assert.equal(frames.size,0);};
+  w.resumeWorkbench();assert.equal(frames.size,0);w.busy='';
+  w.resumeWorkbench();w.resumeWorkbench();assert.equal(frames.size,1);
+  assert.deepEqual(targets,[]);draw();assert.deepEqual(targets,['grid']);
+  w.shortcutsVisible=true;w.resumeWorkbench();assert.equal(frames.size,0);
+  w.shortcutsVisible=false;w.resumeWorkbench();draw();
+  w.resumeWorkbench();w.focusZone='text';draw();w.focusZone='';
+  w.resumeWorkbench();w.workspaceVisible=true;draw();w.workspaceVisible=false;
+  w.resumeWorkbench();w.cancelGridFocus();draw();
+  assert.deepEqual(targets,['grid','grid']);
+});
+test('编辑框保留输入、选择与本地撤销，工作台组合键优先于输入法',()=>{
+  const {w,actions,send}=route({focusZone:'text'});
+  for(const code of [2054,2071,2017])assert.equal(send(code),false);
+  assert.equal(send(2017,['Ctrl']),false);assert.equal(send(2042,['Ctrl'],true),false);
+  send(2035,['Ctrl'],true);send(2054,['Ctrl'],true);send(2097);
+  assert.deepEqual(actions,['save','commit','loop']);
+  w.focusZone='grid';send(2054);send(2017,['Ctrl']);
+  assert.deepEqual(actions.slice(-2),['edit','selectAll']);
+});
+test('自定义键立即生效，波形不冒用表格键，多选拒绝无关操作',()=>{
+  const cfg=defaultShortcuts();lookup(cfg,'continuous').key='F11';
+  const {w,actions,send}=route({focusZone:'wave',shortcutConfig:encodeShortcuts(cfg)});
+  assert.equal(send(2093),false);send(2100);assert.equal(send(2054),false);
+  w.multi=true;send(2100);send(2070);assert.deepEqual(actions,['continuous','escape']);
+});

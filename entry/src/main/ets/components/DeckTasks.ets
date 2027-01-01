@@ -9,7 +9,7 @@ import { AegisubNative, NativeKeyStep, NativeWaveStep } from '../core/NativeType
 export const MAX_WAVE_MS: number = 3 * 60 * 60 * 1000 + 60 * 1000;
 // One TaskPool step must stay far below the 180 s synchronous task limit so a switch
 // never waits for a whole film and cancellation is observed promptly.
-export const WAVE_STEP_BUDGET_MS: number = 500;
+export const WAVE_STEP_BUDGET_MS: number = 100;
 export function waveColumns(duration: number): number {
   if (!Number.isInteger(duration) || duration < 1 || duration > MAX_WAVE_MS) { return 0; }
   return Math.min(MAX_WAVE_MS / 5, Math.max(1000, Math.ceil(duration / 4)));

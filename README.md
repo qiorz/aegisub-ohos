@@ -6,7 +6,7 @@
 
 [快速上手](#快速上手) · [快捷键](#快捷键) · [产品路线图](docs/ROADMAP.md) · [验证与限制](#验证与限制) · [源码构建](#源码构建) · [隐私政策](https://raw.githubusercontent.com/qiorz/aegisub-ohos/main/entry/src/main/resources/rawfile/privacy.txt)
 
-下图为 1.0 历史界面。当前版本为 1.4.0（1040000），包含 1.3.1 维护修复。
+下图为 1.0 历史界面。当前版本为 1.4.1（1040001），包含 1.3.1 的保存与恢复改进和 1.4.0 的精准打轴功能。
 
 ![幕刻 1.0 的内置校对示例、预览、波形与字幕表格](docs/assets/muke-1.0.png)
 
@@ -25,6 +25,12 @@
 5. **保存编辑版。** 首次保存请选一个新文件名，之后 `Ctrl+S` 写回该副本。重新打开磁盘文件后，它又会作为受保护的原稿导入。
 
 > **保留样式请保存为 ASS。** 导出 SRT 只保留对白和时间，不保留字体、颜色、定位等 ASS 信息，也不代替保存工程。
+
+## 1.4.1 · 长片导入与快捷键
+
+- **边解析边校对。** 媒体区下方分别显示波形（或频谱）和视频帧索引的进度。读完各自的轨道后进度条自动收起。解析期间可以继续选行，在字幕表中按空格试听。
+- **快速切行。** 点选后先更新当前行和编辑框，连续切行时合并视频定位请求。播放头移动不再重画整条波形。修复关闭对照面板后字幕表中部仍可能点不动的问题。
+- **键盘焦点。** 修复冷启动、关闭设置和重新载入后快捷键不响应的问题。点选波形后可用左右键微调 40 ms；在字幕表中用上下键换行。自定义快捷键录入时会显示修饰键状态。
 
 ## 1.4.0 · 精准打轴
 
@@ -105,6 +111,7 @@
 
 ## 验证与限制
 
+- **1.4.1 修复验证**：QXS-W00 平板、调试包、11 分 25 秒 1440p VP9 / Opus MKV 和 226 行双语字幕。通过 USB 模拟点按和按键，13 次选行均命中，其中 9 次发生在波形解析期间；已验证解析中按空格试听。单次样本结果不代表所有设备和片源。
 - **1.4.0 本地验证**：QXS-W00 平板、API 26、调试包。四种合成样片（23.976、25、29.97 fps 与 VFR）共 384 个 PTS、16 个关键帧与基准相符；32 次 AVPlayer 跨关键帧前后定位的视频表面帧号正确。单独的静帧提取接口未能识别帧号，两者不可混用。实机另测万行稿往返、两小时波形和双轨频谱。复测入口见[测试说明](scripts/qa14/README.md)。
 
 - **1.3.0 真机检查**（QXS-W00，API 26，ARM64 调试版）：在独立稿件中验证排版渲染、逐字标签、双语写入和样式撤销；检查 ZIP 解压、模拟字体槽、视频、重开及非空目标保护。3 秒双音轨 H.264/AAC 样片的 440 Hz、3130 Hz 峰值落在不同频带，检出 0、1000、2000 ms 三个同步帧。该检查不代表所有片源、系统选择器或市场签署流程。
@@ -121,7 +128,7 @@
 
 本项目是 [Aegisub 3.5.0](https://github.com/TypesettingTools/Aegisub/tree/v3.5.0) 的独立移植，不代表上游团队。ArkUI 工作台通过 N-API 调用 C++ 内核，系统 AVPlayer / AVCodec 处理媒体，libass 叠加预览。
 
-[幕刻 1.4.0 发布说明](https://github.com/qiorz/aegisub-ohos/releases/tag/v1.4.0) · [未签名 ARM64 HAP](https://github.com/qiorz/aegisub-ohos/releases/download/v1.4.0/Muke-1.4.0-arm64-unsigned.hap) · [完整对应源码（ZIP）](https://github.com/qiorz/aegisub-ohos/releases/download/v1.4.0/Muke-1.4.0-source.zip)
+[幕刻 1.4.1 发布说明](https://github.com/qiorz/aegisub-ohos/releases/tag/v1.4.1) · [未签名 ARM64 HAP](https://github.com/qiorz/aegisub-ohos/releases/download/v1.4.1/Muke-1.4.1-arm64-unsigned.hap) · [完整对应源码（ZIP）](https://github.com/qiorz/aegisub-ohos/releases/download/v1.4.1/Muke-1.4.1-source.zip)
 
 **安装提示：** GitHub 提供的 HAP 为未签名 Release 包，不能直接安装。请使用自己的签名配置构建和调试。
 

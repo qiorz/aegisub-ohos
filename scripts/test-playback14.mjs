@@ -23,6 +23,7 @@ const source = [
   'const image = {PixelMapFormat: {}, AlphaType: {}, createPixelMapSync() { return {}; }};',
   'const taskpool = { Task: class {} }; function indexKeys() {}',
   'export const keyWorkers = { execute: async () => ({job: 0, times: new Int32Array(0)}) };',
+  'const analysis = keyWorkers;',
   'export class Deck {',
   part("@Prop @Watch('reload')", 'private pictureWidth()').replace(/@(Prop|State|Watch)(?:\('[^']*'\))?\s*/g, ''),
   part('private paintSpectrum(', '@Prop vertical'), part('private frameLabel()', 'private frameMenu()'),
@@ -53,6 +54,36 @@ async function create() {
   await d.open(d.generation);
   return {d, player, events};
 }
+
+test('rapid bilingual row changes coalesce exact seeks; space and direct navigation take priority', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {d,player}=await create();
+  d.control('row:500');d.control('row:500');d.control('row:920');
+  t.mock.timers.tick(84);assert.deepEqual(player.seeks,[]);
+  t.mock.timers.tick(1);assert.deepEqual(player.seeks,[920]);player.landed();
+  d.control('row:920');t.mock.timers.tick(100);assert.deepEqual(player.seeks,[920]);
+  d.control('row:660');d.control('line');assert.deepEqual(player.seeks,[920,500]);
+  player.landed();await flush();t.mock.timers.tick(100);
+  assert.equal(player.state,'playing');assert.deepEqual(player.seeks,[920,500]);
+  d.control('row:700');await flush();d.control('seek:42');t.mock.timers.tick(100);
+  assert.deepEqual(player.seeks,[920,500,42]);
+});
+
+test('a stale completion or media change cannot revive a pending row seek', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {d,player}=await create();
+  d.control('seek:100');d.control('row:700');player.landed();assert.deepEqual(player.seeks,[100]);
+  d.control('row:1200');t.mock.timers.tick(85);assert.deepEqual(player.seeks,[100,1200]);
+  player.landed();d.control('row:1300');d.disconnect();t.mock.timers.tick(200);
+  assert.equal(d.rowTimer,-1);assert.deepEqual(player.seeks,[100,1200]);
+});
+
+test('playback ticks move the playhead without repainting the whole waveform; row watchers share a paint',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {d}=await create();let paints=0;d.paint=()=>{paints++;};
+  for(let i=1;i<60;i++)d.locate(i*20);assert.equal(paints,0);
+  d.rowChanged();d.rangeChanged();d.rangeChanged();t.mock.timers.tick(1);assert.equal(paints,1);
+});
 
 test('edge windows clamp to the file; independent before-only / after-only, invalid input, karaoke exact', () => {
   const range = M.playbackRange;

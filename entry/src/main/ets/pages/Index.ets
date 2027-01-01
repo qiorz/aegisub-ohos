@@ -11,7 +11,7 @@ import { availableFonts } from '../components/DeckTasks';
 import { checkProject, comparisonFont } from '../core/ProjectChecks';
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
-import { loadShortcuts, shortcutAction } from '../core/ShortcutKeys';
+import { requestKeyFocus, loadShortcuts, shortcutAction } from '../core/ShortcutKeys';
 import { ShortcutPanel } from '../components/ShortcutPanel';
 import { CompareHost } from '../components/ComparePanel';
 import { ExternalOpen } from '../core/ExternalOpen';
@@ -48,14 +48,16 @@ struct Index {
   private clock: number = 0;
   private recoveryTimer: number = -1;
   private previewTimer: number = -1;
+  private scrollTimer: number = -1;
   private recoveryBlocked: boolean = false;
   private recoveryDue: boolean = false;
   private styleIndex: number = 0;
-  private focusZone: string = 'grid';
+  private focusZone: string = '';
+  private compareFocused: boolean = false;
   @State title: string = '未命名.ass';
   @State message: string = '打开 ASS、SSA 或 SRT 开始校对，或在空稿直接输入。导入原稿受保护。';
   @State failed: boolean = false;
-  @State @Watch('drainExternal') busy: string = '';
+  @State @Watch('resumeWorkbench') busy: string = '';
   @State fileModified: boolean = false;
   @State pendingLine: boolean = false;
   @State protectedCopy: boolean = false;
@@ -68,8 +70,8 @@ struct Index {
   @State families: string[] = [];
   @State definitions: NativeStyle[] = [];
   @State debugChecks: boolean = false;
-  @State @Watch('drainExternal') aboutVisible: boolean = false;
-  @State @Watch('drainExternal') editingStyle: boolean = false;
+  @State @Watch('resumeWorkbench') aboutVisible: boolean = false;
+  @State @Watch('resumeWorkbench') editingStyle: boolean = false;
   @State preview: string = '';
   @State video: string = '';
   @State command: string = '';
@@ -84,8 +86,8 @@ struct Index {
   @State vertical: boolean = false;
   @State dragging: boolean = false;
   @State overGrip: boolean = false;
-  @State @Watch('drainExternal') workspaceVisible: boolean = false;
-  @State @Watch('drainExternal') shortcutsVisible: boolean = false;
+  @State @Watch('resumeWorkbench') workspaceVisible: boolean = false;
+  @State @Watch('resumeWorkbench') shortcutsVisible: boolean = false;
   @State shortcutConfig: string = '';
   @State compareRequest: number = 0;
   @State fontRevision: number = 0;
@@ -98,7 +100,7 @@ struct Index {
   @State replacement: string = '';
   @State multi: boolean = false;
   @State picked: number[] = [];
-  @State @Watch('drainExternal') tool: string = '';
+  @State @Watch('resumeWorkbench') tool: string = '';
   private anchor: number = -1;
   private caret: number = -1;
 
@@ -145,12 +147,37 @@ struct Index {
     this.workspaceVisible = false;
   }
 
-  private drainExternal(): void {
-    if (!this.mounted || !this.pendingOpen || this.busy || this.editingStyle || this.tool ||
-      this.aboutVisible || this.workspaceVisible || this.shortcutsVisible) { return; }
-    const uri = this.pendingOpen;
-    this.pendingOpen = '';
-    this.open(false, uri).finally(() => ExternalOpen.finish(uri));
+  private editorEnabled(): boolean {
+    return this.ready && !this.busy && !this.editingStyle && !this.tool &&
+      !this.aboutVisible && !this.workspaceVisible && !this.shortcutsVisible;
+  }
+
+  // @Watch runs before ArkUI re-enables the editor. Wait for the updated tree,
+  // then restore the list only if the user has not already focused another control.
+  private focusPending: boolean = false;
+  private cancelGridFocus(): void {
+    if (!this.focusPending) { return; }
+    this.getUIContext().getUIObserver().off('willDraw', this.restoreGridFocus);
+    this.focusPending = false;
+  }
+
+  private restoreGridFocus: () => void = () => {
+    this.cancelGridFocus();
+    if (this.mounted && this.editorEnabled() && !this.pendingOpen && !this.compareFocused && !this.focusZone) {
+      requestKeyFocus(this.getUIContext(), 'grid');
+    }
+  };
+
+  private resumeWorkbench(): void {
+    if (!this.mounted || !this.editorEnabled()) { return; }
+    if (this.pendingOpen) {
+      const uri = this.pendingOpen;
+      this.pendingOpen = '';
+      this.open(false, uri).finally(() => ExternalOpen.finish(uri));
+    } else if (!this.focusPending) {
+      this.focusPending = true;
+      this.getUIContext().getUIObserver().on('willDraw', this.restoreGridFocus);
+    }
   }
 
   aboutToAppear(): void {
@@ -178,7 +205,7 @@ struct Index {
     if (this.debugChecks) { hilog.info(0xA361, 'Muke', 'workbench initialized'); }
     this.offerRecovery().then(() => {
       if (!this.mounted) { return; }
-      ExternalOpen.subscribe((uri: string) => { this.pendingOpen = uri; this.drainExternal(); });
+      ExternalOpen.subscribe((uri: string) => { this.pendingOpen = uri; this.resumeWorkbench(); });
     });
   }
 
@@ -219,8 +246,10 @@ struct Index {
   aboutToDisappear(): void {
     if (!this.ready) { return; }
     this.mounted = false;
+    this.cancelGridFocus();
     ExternalOpen.unsubscribe();
     clearInterval(this.recoveryTimer);
+    clearTimeout(this.scrollTimer);
     clearTimeout(this.previewTimer);
     this.checkpoint();
     this.media?.clear();
@@ -308,6 +337,7 @@ struct Index {
   private select(index: number, locate: boolean = true, keepPlaying: boolean = false): void {
     this.caret = -1;
     clearTimeout(this.previewTimer);
+    clearTimeout(this.scrollTimer);
     this.current = Math.min(Math.max(0, index), this.count - 1);
     this.draft = new LineDraft(this.rows.items[this.current]);
     this.updateLane();
@@ -316,10 +346,10 @@ struct Index {
     if (this.current < 0) { return; }
     if (locate && !keepPlaying) {
       this.clock = this.rows.items[this.current].start;
-      this.signal(`seek:${this.clock}`);
+      this.signal(`row:${this.clock}`);
     }
     if (!locate) { return; }
-    setTimeout(() => {
+    this.scrollTimer = setTimeout(() => {
       if (this.current >= 0) { this.scroller.scrollToIndex(this.current, false, ScrollAlign.AUTO); }
     }, 20);
   }
@@ -660,7 +690,7 @@ struct Index {
   }
 
   private focusText(): void {
-    this.getUIContext().getFocusController().requestFocus('dialogue');
+    requestKeyFocus(this.getUIContext(), 'dialogue');
   }
 
   private async readFonts(): Promise<void> {
@@ -701,10 +731,19 @@ struct Index {
     this.editingStyle = true;
   }
 
-  private keys(event: KeyEvent): boolean {
-    if (event.type !== KeyType.Down || this.busy || this.editingStyle || this.tool ||
-      this.aboutVisible || this.shortcutsVisible || this.workspaceVisible) { return false; }
-    return this.dispatch(shortcutAction(event, this.shortcutConfig, this.focusZone === 'grid', this.multi));
+  // Keep the listener on the common focus ancestor. Dialogs and busy states disable
+  // the editor column, leaving its parent focused after the dialog closes.
+  private keys(event: KeyEvent, beforeIme: boolean = false): boolean {
+    if (event.type !== KeyType.Down || !this.editorEnabled() || this.compareFocused) { return false; }
+    const input = this.focusZone === 'text' || this.focusZone === 'field';
+    const action = shortcutAction(event, this.shortcutConfig, this.focusZone === 'grid', this.multi);
+    if (!action || (input && this.multi && action !== 'escape')) { return false; }
+    // Native editing must get the first chance to undo/redo text. Unbound typing,
+    // caret movement and the editor submit key are not grid shortcuts.
+    if (beforeIme && input && (action === 'undo' || action === 'redo')) { return false; }
+    if (!this.dispatch(action)) { return false; }
+    event.stopPropagation();
+    return true;
   }
 
   private rowMenu(action: string, index: number): void {
@@ -1094,6 +1133,8 @@ struct Index {
         this.privacyStart()
       }
     }.width('100%').height('100%').backgroundColor(theme(this.light).base)
+    .onKeyPreIme((event: KeyEvent) => this.keys(event, true))
+    .onKeyEvent((event: KeyEvent) => this.keys(event))
   }
 
   @Builder
@@ -1136,7 +1177,9 @@ struct Index {
           onHold: (index: number) => this.multi ? this.toggleRow(index, true) : this.beginSelection(index),
           onPick: (index: number) => this.pickRow(index), onEnter: () => this.focusText(),
           onContext: (action: string, index: number) => this.rowMenu(action, index),
-          onFocusGrid: () => { this.focusZone = 'grid'; }
+          onFocusGrid: () => { this.focusZone = 'grid'; },
+          onBlurGrid: () => { if (this.focusZone === 'grid') { this.focusZone = ''; } },
+          onGridKey: (event: KeyEvent): boolean => this.keys(event, true)
         }).width('100%').layoutWeight(1)
         Row({ space: 8 }) {
           Text(this.busy || this.message).fontSize(12).fontColor(this.failed && !this.busy ? theme(this.light).error : theme(this.light).muted)
@@ -1147,10 +1190,11 @@ struct Index {
         }
         .height(27).padding({ left: 14, right: 14 }).backgroundColor(theme(this.light).bar).width('100%')
       }
-      .width('100%').height('100%').enabled(!this.aboutVisible && !this.editingStyle && !this.busy && !this.tool &&
-        !this.workspaceVisible && !this.shortcutsVisible)
-      .onKeyEvent((event: KeyEvent) => this.keys(event))
-      CompareHost({ request: this.compareRequest })
+      .width('100%').height('100%').enabled(this.editorEnabled())
+      .onBlur(() => { this.focusZone = ''; })
+      CompareHost({ request: this.compareRequest,
+        onPanelFocus: (focused: boolean) => { this.compareFocused = focused; }
+      })
       if (this.workspaceVisible) {
         Column().width('100%').height('100%').backgroundColor('#99050D15').onClick(() => { this.workspaceVisible = false; })
         this.workspacePanel()
@@ -1224,6 +1268,7 @@ struct Index {
       }
     }
     .width('100%').height('100%').backgroundColor(theme(this.light).base)
+    .onAppear(() => this.resumeWorkbench())
     .onAreaChange((_, a) => {
       this.resizeWindow(Number(a.width), Number(a.height));
     })

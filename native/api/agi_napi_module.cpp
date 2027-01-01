@@ -1674,6 +1674,7 @@ napi_value js_key_step(napi_env env, napi_callback_info info) {
 		    set_pts(env, out, "times", result.times) && set_pts(env, out, "frames", result.frames)) {
 			if (result.done) MediaKeyRelease(id);
 			set_int32(env, out, "job", result.done ? 0 : id);
+			set_int32(env, out, "scannedMs", result.scanned_ms);
 			set_string(env, out, "codec", result.codec.c_str());
 			set_double(env, out, "fps", result.fps);
 			set_int32(env, out, "width", result.width);
