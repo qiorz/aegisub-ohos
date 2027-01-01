@@ -21,7 +21,9 @@ import { NativeLine, NativeStyle } from '../core/NativeTypes';
 import { DocumentStore } from '../core/DocumentStore';
 import { EditSession, LineDraft } from '../core/EditSession';
 import { MediaFiles } from '../core/MediaFiles';
-import { milliseconds, previewLine, stamp } from '../core/SubtitleText';
+import { LAST_ASS_MS, milliseconds, previewLine, stamp } from '../core/SubtitleText';
+import { TimingRow } from '../core/TimingDrag';
+import { timelineWindow, moveSelection } from '../core/TimingSelection';
 import { SubtitleGrid, SubtitleRows } from '../components/SubtitleGrid';
 import { StyleEditor } from '../components/StyleEditor';
 import { AboutMuke } from '../components/AboutMuke';
@@ -89,6 +91,8 @@ struct Index {
   @State fontRevision: number = 0;
 
   @State showDeck: boolean = true;
+  @State continuous: boolean = false;
+  @State laneRows: TimingRow[] = [];
   @State finding: boolean = false;
   @State needle: string = '';
   @State replacement: string = '';
@@ -301,15 +305,16 @@ struct Index {
     this.select(index, locate);
   }
 
-  private select(index: number, locate: boolean = true): void {
+  private select(index: number, locate: boolean = true, keepPlaying: boolean = false): void {
     this.caret = -1;
     clearTimeout(this.previewTimer);
     this.current = Math.min(Math.max(0, index), this.count - 1);
     this.draft = new LineDraft(this.rows.items[this.current]);
+    this.updateLane();
     this.preview = this.script;
     this.pendingLine = false;
     if (this.current < 0) { return; }
-    if (locate) {
+    if (locate && !keepPlaying) {
       this.clock = this.rows.items[this.current].start;
       this.signal(`seek:${this.clock}`);
     }
@@ -341,24 +346,43 @@ struct Index {
     if (this.current < 0 || (!advance && !this.pendingLine)) { return true; }
     try {
       const value = this.draft.toLine(this.rows.items[this.current]);
+      const previous = this.core().revision();
       const index = this.core().commitLine(this.current, value, advance);
-      this.reload(index, advance);
+      this.finishSelection();
+      if (this.core().revision() !== previous) {
+        // Only the edited row and, at EOF, one appended row can change here.
+        const edited = this.core().lineAt(this.current);
+        const appended = index === this.count ? this.core().lineAt(index) : null;
+        if (!edited || (index === this.count && !appended)) { this.reload(index, advance); return true; }
+        this.rows.update(this.current, edited);
+        if (appended) { this.rows.append(appended); this.count++; }
+        this.canUndo = this.core().canUndo;
+        this.canRedo = this.core().canRedo;
+        this.fileModified = this.session!.dirty();
+        this.script = this.core().serialize('preview.ass');
+      }
+      this.recoveryDue = true;
+      this.select(index, advance, advance && this.continuous && !!this.video);
       this.notice(advance ? '已提交整句 · 可撤销' : '编辑已应用，请保存到文件');
       return true;
     } catch (e) { this.error(e as Error); return false; }
   }
 
   private finishSelection(): void {
+    if (!this.multi && this.picked.length === 0 && this.anchor < 0) { return; }
     this.multi = false;
     this.picked = [];
     this.anchor = -1;
+    if (this.current >= 0) { this.updateLane(); }
   }
 
   private beginSelection(index: number): void {
     if (index < 0 || !this.commit(false)) { return; }
     this.finding = false;
+    this.continuous = false;
     this.multi = true;
     this.picked = [index];
+    if (index !== this.current) { this.select(index); } else { this.updateLane(); }
     this.anchor = index;
     this.focusZone = 'grid';
     this.notice('点按增减选区 · 长按另一行连续选择 · Esc 退出');
@@ -379,6 +403,8 @@ struct Index {
         this.picked.concat([index]).sort((a: number, b: number) => a - b);
       this.anchor = index;
     }
+    if (this.picked.length && !this.picked.includes(this.current)) { this.select(this.picked[0]); }
+    else { this.updateLane(); }
   }
 
   private openTool(name: string): void {
@@ -445,6 +471,7 @@ struct Index {
         if (!input) { return; }
         try { this.session!.importFile(input); } finally { this.store!.removeImport(input.path); }
       }
+      this.continuous = false;
       this.video = '';
       this.media!.clear();
       this.clearRecovery();
@@ -465,6 +492,9 @@ struct Index {
 
   private async save(asNew: boolean = false, srt: boolean = false): Promise<void> {
     if (this.busy || !this.commit(false)) { return; }
+    this.signal('stop');
+    // Snapshot before opening the picker: permission prompts may hide the page.
+    this.checkpoint();
     this.busy = srt ? '导出 SRT' : '保存 ASS';
     try {
       if (srt) {
@@ -475,9 +505,25 @@ struct Index {
       }
       if (this.protectedCopy && !await this.confirm('保留导入原件',
         '请为编辑副本选择新文件名。原稿不变；输出不包含本机媒体路径，非标准字段或部分特效可能无法保留。', '另存 ASS')) { return; }
-      if (!await this.session!.save(asNew)) { return; }
+      try {
+        if (!await this.session!.save(asNew)) { return; }
+      } catch (e) {
+        this.recoveryDue = true;
+        this.checkpoint();
+        const reason = (e as Error).message || '请检查可用空间和文件授权';
+        this.notice(reason + ' · 编辑仍在，请另存为', true);
+        if (!this.mounted || asNew || !await this.confirm('保存失败，改为另存？',
+          reason + '。当前编辑仍在，请选择有写入权限和足够空间的新位置。', '另存为')) { return; }
+        if (!await this.session!.save(true)) { return; }
+      }
       this.title = this.session!.name;
-      this.fileModified = false;
+      this.fileModified = this.session!.dirty();
+      if (this.fileModified || this.pendingLine) {
+        this.recoveryDue = true;
+        this.checkpoint();
+        this.notice('保存期间稿件有变化，请再次保存', true);
+        return;
+      }
       this.protectedCopy = false;
       this.notice('已写入并核对 ASS 文件');
       this.clearRecovery();
@@ -505,6 +551,7 @@ struct Index {
       this.session = new EditSession(this.store!, this.core());
       this.session.name = '校对示例.ass';
       this.clearRecovery();
+      this.continuous = false;
       this.video = path;
       this.showDeck = true;
       this.reload(0);
@@ -565,12 +612,51 @@ struct Index {
     } catch (e) { this.error(e as Error); }
   }
 
-  private mark(start: number, end: number): void {
-    if (this.multi || this.tool) { return; }
-    if (this.current < 0) { return; }
+  private updateLane(): void {
+    this.laneRows = timelineWindow(this.rows.items, this.current, this.picked);
+  }
+
+  private toggleContinuous(): void {
+    if (this.multi || this.tool || this.busy) { return; }
+    this.continuous = !this.continuous;
+    if (this.continuous) {
+      this.showDeck = true;
+      this.notice('连续打轴 · 标入后按标出自动提交下一句，播放不断。可再次点按关闭');
+    } else { this.notice('已关闭连续打轴'); }
+  }
+
+  private mark(start: number, end: number, isOut: boolean = false): void {
+    if (this.multi || this.tool || this.busy || this.current < 0) { return; }
+    if (this.continuous && isOut) {
+      const input = milliseconds(this.draft.start);
+      if (input < 0 || input >= end || start !== input) {
+        this.notice('出点必须晚于当前入点，请重新标记', true); return;
+      }
+    }
     this.draft.start = stamp(start);
     this.draft.end = stamp(end);
     this.draftChanged();
+    if (this.continuous && isOut) { this.commit(true); }
+  }
+
+  private dragTime(start: number, end: number, move: boolean, duration: number = 0): void {
+    if (this.busy || this.tool || this.current < 0) { return; }
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start ||
+      end > LAST_ASS_MS || (duration > 0 && end > duration)) {
+      this.notice('拖动超出有效时间范围', true); return;
+    }
+    if (this.multi) {
+      if (!move || !this.picked.length) { return; }
+      try {
+        const next = moveSelection(this.rows.items, this.current, this.picked, start, end, duration);
+        this.applyRows(next, this.current, `平移 ${this.picked.length} 行`);
+      } catch (e) { this.error(e as Error); }
+      return;
+    }
+    // Preserve a pre-existing text draft as a separate edit from the pointer gesture.
+    if (!this.commit(false)) { return; }
+    this.mark(start, end);
+    if (this.commit(false)) { this.notice('时间已应用 · 可撤销'); }
   }
 
   private focusText(): void {
@@ -640,6 +726,12 @@ struct Index {
       case 'find': this.finding = true; break;
       case 'undo': this.undo(); break;
       case 'redo': this.undo(true); break;
+      case 'continuous': this.toggleContinuous(); break;
+      case 'markIn': case 'markOut': case 'loop': case 'framePrev': case 'frameNext':
+      case 'previewIn': case 'previewOut':
+        if (!this.showDeck || !this.mediaSize(this.layout.media)) { this.notice('请先展开预览并留出波形空间'); }
+        else { this.signal(action); }
+        break;
       case 'play': this.signal('play'); break;
       case 'line': this.signal('line'); break;
       case 'up': this.pickRow(this.current - 1); break;
@@ -659,7 +751,7 @@ struct Index {
       case 'shortcuts': this.shortcutsVisible = true; break;
       case 'selectAll':
         if (!this.multi) { this.beginSelection(this.current); }
-        if (this.multi) { this.picked = this.rows.items.map((_: NativeLine, i: number) => i); }
+        if (this.multi) { this.picked = this.rows.items.map((_: NativeLine, i: number) => i); this.updateLane(); }
         break;
       default: return false;
     }
@@ -742,9 +834,11 @@ struct Index {
   action(label: string, handler: () => void, primary: boolean = false) {
     Button(label === '视频' ? (this.video ? '换视频' : '打开视频') :
       label === '预览' ? (this.showDeck ? '收起预览' : '展开预览') :
+      label === '连续打轴' && this.continuous ? '连续打轴 ✓' :
       label === '对白' && this.draft.comment ? '注释' : label, { type: ButtonType.Normal })
       .height(30).borderRadius(6).padding({ left: 10, right: 10 })
-      .backgroundColor(primary ? theme(this.light).accent : theme(this.light).button).fontColor(primary ? theme(this.light).base : theme(this.light).text)
+      .backgroundColor(primary || (label === '连续打轴' && this.continuous) ? theme(this.light).accent : theme(this.light).button)
+      .fontColor(primary || (label === '连续打轴' && this.continuous) ? theme(this.light).base : theme(this.light).text)
       .fontSize(13).fontWeight(FontWeight.Medium)
       .enabled(this.available(label)).opacity(this.available(label) ? 1 : 0.44)
       .onClick(handler)
@@ -795,7 +889,7 @@ struct Index {
     Row({ space: 9 }) {
       if (this.multi) {
         Text('批量编辑').fontSize(16).fontColor(theme(this.light).text).fontWeight(FontWeight.Bold)
-        Text('点按选行，长按另一行连选').fontSize(13).fontColor(theme(this.light).muted).layoutWeight(1)
+        Text('点按选行 · 拖动波形中段整体平移').fontSize(13).fontColor(theme(this.light).muted).layoutWeight(1)
         this.action('完成', () => this.finishSelection())
       } else {
         Image($r('app.media.app_icon')).width(30).height(30).borderRadius(7)
@@ -808,6 +902,7 @@ struct Index {
             this.action('打开字幕', () => { this.open(); }, true)
             this.action('新建', () => { this.open(true); })
             this.action('示例', () => { this.example(); })
+            this.action('连续打轴', () => this.toggleContinuous())
             this.action('对照', () => { this.compareRequest++; })
             this.action('保存', () => { this.save(); })
             this.action('另存为', () => { this.save(true); })
@@ -938,8 +1033,8 @@ struct Index {
     Scroll() {
       Row({ space: 8 }) {
         Text(`已选 ${this.picked.length} / ${this.count}`).fontColor(theme(this.light).accent).fontSize(14)
-        this.action('全选', () => { this.picked = this.rows.items.map((_: NativeLine, i: number) => i); })
-        this.action('清空选择', () => { this.picked = []; this.anchor = -1; })
+        this.action('全选', () => { this.picked = this.rows.items.map((_: NativeLine, i: number) => i); this.updateLane(); })
+        this.action('清空选择', () => { this.picked = []; this.anchor = -1; this.updateLane(); })
         this.action('平移时间', () => this.openTool('平移时间'), true)
         this.action('更换样式', () => this.openTool('更换样式'))
         this.action('合并', () => { this.batchAction(false); })
@@ -1018,7 +1113,16 @@ struct Index {
             startMs: Math.max(0, milliseconds(this.draft.start)), endMs: Math.max(0, milliseconds(this.draft.end)),
             onFocusWave: () => { this.focusZone = 'wave'; },
             onCommit: () => { if (!this.multi && !this.tool) { this.commit(true); } },
-            onMark: (start: number, end: number) => this.mark(start, end),
+            continuous: this.continuous, laneId: this.current, laneRows: this.laneRows, laneMulti: this.multi,
+            editable: this.current >= 0 && (!this.multi || this.picked.length > 0),
+            onDragMark: (start: number, end: number, move: boolean, duration?: number) => {
+              this.dragTime(start, end, move, duration || 0);
+            },
+            onLaneSelect: (id: number) => {
+              if (!this.multi) { this.beginSelection(this.current); }
+              if (this.multi && id !== this.current) { this.toggleRow(id); }
+            },
+            onMark: (start: number, end: number, isOut?: boolean) => this.mark(start, end, !!isOut),
             onPosition: (ms: number) => { this.clock = ms; },
             onMessage: (s: string) => this.notice(s)
           })

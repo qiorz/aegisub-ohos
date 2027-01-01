@@ -1644,6 +1644,16 @@ napi_value js_decode_peaks(napi_env env, napi_callback_info info) {
 	return nullptr;
 }
 
+static bool set_pts(napi_env env, napi_value out, const char *name, const std::vector<int32_t> &times) {
+	napi_value buffer = nullptr, array = nullptr;
+	void *data = nullptr;
+	const size_t size = (times.empty() ? 1 : times.size()) * sizeof(int32_t);
+	if (napi_create_arraybuffer(env, size, &data, &buffer) != napi_ok || !data ||
+	    napi_create_typedarray(env, napi_int32_array, times.size(), buffer, 0, &array) != napi_ok) return false;
+	if (!times.empty()) std::memcpy(data, times.data(), size);
+	return napi_set_named_property(env, out, name, array) == napi_ok;
+}
+
 napi_value js_key_step(napi_env env, napi_callback_info info) {
 	size_t argc = 3;
 	napi_value argv[3] = {};
@@ -1658,17 +1668,16 @@ napi_value js_key_step(napi_env env, napi_callback_info info) {
 	}
 	try {
 		if (!id) id = MediaKeyStart(fd, track);
-		std::vector<int32_t> times;
-		bool done = false;
-		napi_value out = nullptr, buffer = nullptr, array = nullptr;
-		void *data = nullptr;
-		if (id && MediaKeyStep(id, times, done) && napi_create_object(env, &out) == napi_ok &&
-		    napi_create_arraybuffer(env, (times.empty() ? 1 : times.size()) * sizeof(int32_t), &data, &buffer) == napi_ok &&
-		    data && napi_create_typedarray(env, napi_int32_array, times.size(), buffer, 0, &array) == napi_ok) {
-			if (!times.empty()) std::memcpy(data, times.data(), times.size() * sizeof(int32_t));
-			if (done) MediaKeyRelease(id);
-			set_int32(env, out, "job", done ? 0 : id);
-			set(env, out, "times", array);
+		MediaKeyResult result;
+		napi_value out = nullptr;
+		if (id && MediaKeyStep(id, result) && napi_create_object(env, &out) == napi_ok &&
+		    set_pts(env, out, "times", result.times) && set_pts(env, out, "frames", result.frames)) {
+			if (result.done) MediaKeyRelease(id);
+			set_int32(env, out, "job", result.done ? 0 : id);
+			set_string(env, out, "codec", result.codec.c_str());
+			set_double(env, out, "fps", result.fps);
+			set_int32(env, out, "width", result.width);
+			set_int32(env, out, "height", result.height);
 			return out;
 		}
 	} catch (...) {}

@@ -16,6 +16,16 @@ const api = await import('data:text/javascript;base64,' + Buffer.from(mock + '\n
 const { defaultShortcuts, encodeShortcuts, decodeShortcuts, shortcutError, resolveShortcut, shortcutAction,
   eventChord, saveShortcuts, loadShortcuts } = api;
 const defaults = defaultShortcuts();
+test('1.3 自定义按键升级后不丢失，新打轴键冲突自动留空', () => {
+  const old = defaultShortcuts().slice(0,24);
+  old.find(s => s.id === 'save').key = 'F5';
+  const cfg = decodeShortcuts(encodeShortcuts(old));
+  assert.equal(resolveShortcut(cfg,'F5',false,false),'save');
+  assert.equal(cfg.find(s => s.id === 'markIn').key,'');
+  assert.equal(resolveShortcut(cfg,'F6',false,false),'markOut');
+  assert.equal(resolveShortcut(cfg,'F8',false,true),'');
+  assert.deepEqual(decodeShortcuts(encodeShortcuts(cfg)),cfg);
+});
 const lookup = (items, id) => items.find(x => x.id === id);
 const ev = (keyCode, mods = []) => ({ keyCode, type: 0, metaKey: 0, getModifierKeyState: ([k]) => mods.includes(k) });
 

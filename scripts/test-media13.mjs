@@ -155,7 +155,7 @@ test('native production PCM streaming and STFT distinguish equal-amplitude tones
       'bool OH_AVFormat_GetStringValue(int,int,const char **s){*s="audio/aac";return true;}',
       between(provider,'bool find_audio_track(', '/// Upper bound on decoded output.'),
       'struct OH_AVCodecBufferAttr { int64_t pts; int size; int flags; };',
-      'constexpr int AV_ERR_OK=0, AV_ERR_UNKNOWN=-1, AVCODEC_BUFFER_FLAGS_SYNC_FRAME=2, AVCODEC_BUFFER_FLAGS_EOS=1;',
+      'constexpr int AV_ERR_OK=0, AV_ERR_UNKNOWN=-1, AVCODEC_BUFFER_FLAGS_SYNC_FRAME=2, AVCODEC_BUFFER_FLAGS_EOS=1, AVCODEC_BUFFER_FLAGS_CODEC_DATA=8;',
       'struct Stub { int samples=0, track=7; struct { int p=0; } demuxer; struct { int get(){return 0;} } buffer; };',
       'Stub state; Stub *scanner=&state; int key_id=2; std::mutex key_mutex;',
       'int OH_AVDemuxer_ReadSampleBuffer(int,int track,int) { assert(track==7); return 0; }',

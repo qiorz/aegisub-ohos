@@ -1,3 +1,8 @@
+import { TimingLane } from './TimingLane';
+import { TimingRow } from '../core/TimingDrag';
+import { SilenceIndex } from '../core/Silence';
+import { frameAt, stepFrame } from '../core/FrameIndex';
+import { playbackRange } from '../core/PlaybackRange';
 import { gripCursor } from '../core/WorkspaceCursor';
 import { GRIP, clampVideo } from '../core/Workspace';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -46,7 +51,14 @@ export struct MediaDeck {
   @Prop @Watch('receive') command: string = '';
   onFocusWave: () => void = () => {};
   onCommit: () => void = () => {};
-  onMark: (start: number, end: number) => void = () => {};
+  @Prop laneRows: TimingRow[] = [];
+  @Prop @Watch('rowChanged') laneId: number = -1;
+  @Prop laneMulti: boolean = false;
+  @Prop @Watch('paint') editable: boolean = true;
+  @Prop continuous: boolean = false;
+  onDragMark: (start: number, end: number, move: boolean, duration?: number) => void = () => {};
+  onLaneSelect: (id: number) => void = () => {};
+  onMark: (start: number, end: number, isOut?: boolean) => void = () => {};
   onPosition: (ms: number) => void = () => {};
   onMessage: (message: string) => void = () => {};
 
@@ -88,8 +100,25 @@ export struct MediaDeck {
   private waveJob: number = 0;
   private wavePaintAt: number = 0;
   private cacheDir: string = '';
-  private left: number = 0;
-  private span: number = 12000;
+  @State private left: number = 0;
+  @State private span: number = 12000;
+  @State private loopFrom: number = -1;
+  @State private before: number = 0;
+  @State private after: number = 0;
+  @State private speed: number = 1;
+  private speedTimer: number = -1;
+  @State private showQuiet: boolean = false;
+  private quiet: SilenceIndex | undefined = undefined;
+  private frames: Int32Array = new Int32Array(0);
+  @State private frameCount: number = 0;
+  @State private frameFallback: boolean = false;
+  private frameSeek: number = -1;
+  private frameAnchor: number = -1;
+  @State private videoInfo: string = '';
+  private videoFps: number = 0;
+  private videoCodec: string = '';
+  private audioRevision: number = 0;
+  private reportedAudio: number = -1;
   @State private tracks: AudioChoice[] = [];
   @State private audioId: number = -1;
   @State private switching: boolean = false;
@@ -119,6 +148,19 @@ export struct MediaDeck {
 
   private disconnect(): void {
     this.generation++;
+    clearTimeout(this.speedTimer);
+    this.speedTimer = -1;
+    this.speed = 1;
+    this.loopFrom = -1;
+    this.frameCount = 0;
+    this.frames = new Int32Array(0);
+    this.frameFallback = false;
+    this.frameSeek = -1;
+    this.frameAnchor = -1;
+    this.videoInfo = '';
+    this.videoFps = 0;
+    this.videoCodec = '';
+    this.audioRevision = 0;
     this.tracks = [];
     this.audioId = -1;
     this.switching = false;
@@ -144,6 +186,7 @@ export struct MediaDeck {
     this.peakFilled = 0;
     this.overview = new Float32Array(0);
     this.overviewFilled = -1;
+    this.quiet = undefined;
     this.pendingWave = -1;
     const job = this.waveJob;
     this.waveJob = 0;
@@ -218,12 +261,21 @@ export struct MediaDeck {
       p.on('videoSizeChange', (width: number, height: number) => {
         if (id === this.generation && width > 0 && height > 0) {
           this.ratio = width / height;
+          this.videoInfo = this.describeVideo(width, height, this.videoFps, this.videoCodec);
           this.invalidateFrame();
         }
       });
       p.on('trackChange', (track: number, selected: boolean) => {
         if (id !== this.generation || !selected || !this.tracks.some((item: AudioChoice) => item.id === track)) { return; }
-        this.acceptAudio(track);
+        if (this.switching) { this.reportedAudio = track; }
+        else if (track !== this.audioId) { this.confirmAudio(p, id, track); }
+      });
+      p.on('speedDone', (mode: number) => {
+        if (id !== this.generation) { return; }
+        clearTimeout(this.speedTimer);
+        this.speedTimer = -1;
+        this.speed = mode === media.PlaybackSpeed.SPEED_FORWARD_0_50_X ? 0.5 :
+          mode === media.PlaybackSpeed.SPEED_FORWARD_0_75_X ? 0.75 : 1;
       });
       p.on('stateChange', (state: string) => {
         if (id !== this.generation) { return; }
@@ -248,9 +300,14 @@ export struct MediaDeck {
           } else if (state === 'paused' || state === 'completed') {
             clearInterval(this.timer);
             if (state === 'completed' && !this.seeking && this.target < 0) {
-              this.running = false;
-              this.until = -1;
-              this.locate(this.duration);
+              if (this.loopFrom >= 0 && this.running) {
+                this.target = this.loopFrom;
+                this.pump();
+              } else {
+                this.running = false;
+                this.until = -1;
+                this.locate(this.duration);
+              }
             } else {
               this.sample(p);
             }
@@ -264,7 +321,17 @@ export struct MediaDeck {
           const actual = p.currentTime;
           this.keyAnchor = this.keySeek;
           this.keySeek = -1;
-          this.locate(actual >= 0 ? actual : Math.max(0, at));
+          const landed = actual >= 0 ? actual : Math.max(0, at);
+          if (this.frameSeek >= 0 && Math.abs(landed - this.frameSeek) > 2 &&
+            frameAt(this.frames, landed) !== frameAt(this.frames, this.frameSeek)) {
+            this.frameFallback = true;
+            this.onMessage('播放器未落在目标帧，已改用 40 ms 步进');
+          }
+          // Some players report the prior millisecond after rounding a PTS.
+          // Retain the validated anchor so repeated steps cannot stick there.
+          this.frameAnchor = this.frameFallback ? -1 : this.frameSeek;
+          this.frameSeek = -1;
+          this.locate(landed);
         }
         this.pump();
       });
@@ -294,12 +361,21 @@ export struct MediaDeck {
       this.tracks = audio;
       const visible = video.find((v: number) => selected.includes(v));
       const track = visible !== undefined ? visible : video.length === 1 ? video[0] : -1;
-      if (track >= 0) { this.scanKeys(id, track); }
+      if (track >= 0) {
+        const info = descriptions.find((item: media.MediaDescription) =>
+          Number(item[media.MediaDescriptionKey.MD_KEY_TRACK_INDEX]) === track);
+        if (info) {
+          this.videoFps = Number(info[media.MediaDescriptionKey.MD_KEY_FRAME_RATE]);
+          this.videoCodec = String(info[media.MediaDescriptionKey.MD_KEY_CODEC_MIME] || '');
+          this.videoInfo = this.describeVideo(p.width, p.height, this.videoFps, this.videoCodec);
+        }
+        this.scanKeys(id, track);
+      }
       const current = audio.find((a: AudioChoice) => selected.includes(a.id));
       this.ready = true;
       if (this.source === lastAudio.source && (!current || current.id !== lastAudio.id) &&
         audio.some((a: AudioChoice) => a.id === lastAudio.id)) {
-        await this.switchAudio(lastAudio.id);
+        await this.switchAudio(lastAudio.id, true);
       } else if (current) { this.acceptAudio(current.id); }
       else if (audio.length === 1) { this.acceptAudio(audio[0].id); }
       else { this.status = audio.length ? '请选择音轨' : '无音轨 · 仅时间轴'; }
@@ -313,6 +389,7 @@ export struct MediaDeck {
 
   private resetAnalysis(): void {
     this.waveRevision++;
+    this.quiet = undefined;
     this.pendingWave = -1;
     if (this.waveJob > 0) { cancelWave(this.waveJob); }
     this.peaks = new Float32Array(0);
@@ -336,15 +413,28 @@ export struct MediaDeck {
     this.envelope(this.generation);
   }
 
-  private async switchAudio(track: number): Promise<void> {
+  // A delayed trackChange can refer to a previous selection. Re-read the player
+  // before replacing the waveform and guard against concurrent selections.
+  private async confirmAudio(p: media.AVPlayer, id: number, reported: number): Promise<void> {
+    const revision = ++this.audioRevision;
+    let selected: number[] = [];
+    try { selected = await p.getSelectedTracks(); } catch {}
+    if (id !== this.generation || revision !== this.audioRevision || this.switching) { return; }
+    const current = this.tracks.find((a: AudioChoice) => selected.includes(a.id));
+    this.acceptAudio(current ? current.id : reported);
+  }
+
+  private async switchAudio(track: number, restoring: boolean = false): Promise<void> {
     const p = this.player;
     const id = this.generation;
     if (!p || !this.ready || this.switching || this.audioId === track ||
       !this.tracks.some((item: AudioChoice) => item.id === track)) { return; }
-    if (this.seeking || this.pending || p.state === 'completed') {
+    if (!restoring && (this.seeking || this.pending || p.state === 'completed')) {
       this.onMessage('请在定位结束后或重新播放时切换音轨');
       return;
     }
+    this.audioRevision++;
+    this.reportedAudio = -1;
     this.switching = true;
     this.audioId = -1;
     this.resetAnalysis();
@@ -358,7 +448,8 @@ export struct MediaDeck {
       try { selected = await p.getSelectedTracks(); } catch {}
       if (id !== this.generation) { return; }
       const current = this.tracks.find((a: AudioChoice) => selected.includes(a.id));
-      if (this.audioId < 0 && current) { this.acceptAudio(current.id); }
+      if (current) { this.acceptAudio(current.id); }
+      else if (this.reportedAudio >= 0) { this.acceptAudio(this.reportedAudio); }
       if (this.audioId < 0) { this.status = '未确认音轨 · 请重选'; }
       if (this.audioId !== track) { this.onMessage('未能确认新音轨，请检查播放状态或重试'); }
     } finally {
@@ -381,10 +472,19 @@ export struct MediaDeck {
     this.paint();
   }
 
+  private describeVideo(width: number, height: number, fps: number, codec: string): string {
+    const details: string[] = [];
+    if (width > 0 && height > 0) { details.push(width + '×' + height); }
+    if (fps > 0 && Number.isFinite(fps)) { details.push(fps.toFixed(3) + ' fps（标称）'); }
+    if (codec) { details.push(codec.replace('video/', '')); }
+    return details.join(' · ');
+  }
+
   private async scanKeys(id: number, track: number): Promise<void> {
     const index = new KeyIndex();
     let job = 0;
     let lastPaint = 0;
+    let complete = true;
     this.keyPartial = true;
     this.keyStatus = '正在读取关键帧…';
     try {
@@ -392,9 +492,21 @@ export struct MediaDeck {
         const part = await keyWorkers.execute(new taskpool.Task(indexKeys, this.source, track, job)) as NativeKeyStep;
         job = part.job;
         if (id !== this.generation) { return; }
-        const complete = index.append(part.times, this.duration);
+        complete = complete && index.append(part.times, this.duration);
         this.keyStatus = '正在读取关键帧 · ' + index.count;
-        if (!complete || !job) {
+        if (!job) {
+          if (part.frames && part.frames.length >= 2 && part.frames[0] >= 0 &&
+            part.frames[part.frames.length - 1] < this.duration) {
+            this.frames = part.frames;
+            this.frameCount = part.frames.length;
+          }
+          if (part.fps > 0) { this.videoFps = part.fps; }
+          if (part.codec) { this.videoCodec = part.codec; }
+          if (part.width > 0 && part.height > 0 || part.codec || part.fps > 0) {
+            const width = part.width || this.player?.width || 0;
+            const height = part.height || this.player?.height || 0;
+            this.videoInfo = this.describeVideo(width, height, this.videoFps, this.videoCodec);
+          }
           this.keyPartial = !complete;
           this.keys = index.finish();
           this.keyCount = this.keys.length;
@@ -558,10 +670,11 @@ export struct MediaDeck {
       if (!filled) { throw new Error('Empty waveform'); }
       if (withSpectrum && !this.spectrumFilled) { throw new Error('Empty spectrum'); }
       this.peaks = peaks;
-      this.peakFilled = total;
+      this.peakFilled = filled;
       this.status = this.spectrumMode ? '频谱 · 0–8 kHz' : '音频波形';
       this.paint();
-      if (cache && key) {
+      // Do not cache padded zeros as silence beyond the actual audio stream.
+      if (cache && key && filled === total) {
         // Fire and forget: a failed cache write (full disk, cleared cache) must not
         // turn a decoded waveform into an error. The epoch check inside write() makes
         // a clear during decode win over this late write.
@@ -608,6 +721,12 @@ export struct MediaDeck {
   private async pump(): Promise<void> {
     const p = this.player;
     if (!p || !this.ready || this.pending || this.seeking || this.switching) { return; }
+    // A request queued before preparation did not yet know the real duration.
+    if (this.running && this.until >= 0 && this.target >= this.duration) {
+      this.onMessage('试听起点已超出媒体时长');
+      this.stopPreview();
+      return;
+    }
     const id = this.generation;
     try {
       if (p.state === 'playing' && (!this.running || this.target >= 0)) {
@@ -638,9 +757,13 @@ export struct MediaDeck {
     const at = p.currentTime;
     if (at < 0) { return; }
     if (this.until >= 0 && at >= this.until) {
-      this.running = false;
-      this.target = this.until;
-      this.until = -1;
+      if (this.loopFrom >= 0) {
+        this.target = this.loopFrom;
+      } else {
+        this.running = false;
+        this.target = this.until;
+        this.until = -1;
+      }
       this.pump();
     } else if (at !== this.cursorMs) {
       this.locate(at);
@@ -651,37 +774,108 @@ export struct MediaDeck {
     if (this.active) { this.control(this.command); }
   }
 
+  private stopPreview(): void {
+    if (this.until < 0) { return; }
+    this.running = false;
+    this.loopFrom = -1;
+    this.until = -1;
+    this.target = -1;
+    this.pump();
+  }
+
+  private rowChanged(): void {
+    if (this.active) { this.stopPreview(); this.paint(); }
+  }
+
+  private setSpeed(rate: number): void {
+    const p = this.player;
+    if (!p || !this.ready || this.switching || this.speedTimer >= 0) {
+      this.onMessage('请等待播放器就绪');
+      return;
+    }
+    const mode = rate === 0.5 ? media.PlaybackSpeed.SPEED_FORWARD_0_50_X :
+      rate === 0.75 ? media.PlaybackSpeed.SPEED_FORWARD_0_75_X : media.PlaybackSpeed.SPEED_FORWARD_1_00_X;
+    this.speedTimer = setTimeout(() => {
+      this.speedTimer = -1;
+      this.onMessage('播放器未确认变速，请检查试听效果');
+    }, 2000);
+    try { p.setSpeed(mode); } catch {
+      clearTimeout(this.speedTimer);
+      this.speedTimer = -1;
+      this.onMessage('播放器不支持此倍速');
+    }
+  }
+
+  private step(direction: number): void {
+    const anchor = this.frameSeek >= 0 ? this.frameSeek : this.frameAnchor >= 0 ? this.frameAnchor : this.cursorMs;
+    if (!this.frameCount || this.frameFallback) {
+      this.onMessage('逐帧不可用 · 按 40 ms 步进');
+      this.control('seek:' + (anchor + direction * 40));
+      return;
+    }
+    const ms = stepFrame(this.frames, anchor, direction);
+    if (ms < 0) { this.onMessage(direction < 0 ? '已到首帧' : '已到末帧'); return; }
+    this.control('seekFrame:' + ms);
+  }
+
   private control(input: string): void {
     const args = input.split(':');
-    if (args[0] === 'spectrum') { this.toggleSpectrum(); return; }
-    if (['keyPrev', 'keyNext', 'keyIn', 'keyOut'].includes(args[0])) { this.keyAction(args[0]); return; }
-    if (args[0] === 'seek' || args[0] === 'seekKey' || args[0] === 'stop') {
-      const ms = args[0] === 'stop' ? 0 : Math.round(Number(args[1]));
+    const action = args[0];
+    if (action === 'spectrum') { this.toggleSpectrum(); return; }
+    if (action === 'silence') {
+      this.showQuiet = !this.showQuiet;
+      if (this.showQuiet) { this.onMessage('金线提示静音候选（≥300 ms、−42 dB），不会自动切行'); }
+      else { this.quiet = undefined; }
+      this.paint();
+      return;
+    }
+    if (action === 'speed') { this.setSpeed(this.speed === 1 ? 0.75 : this.speed === 0.75 ? 0.5 : 1); return; }
+    if (action === 'padding') {
+      this.stopPreview();
+      this.before = this.before >= 1000 ? 0 : this.before + 250;
+      this.after = this.before;
+      return;
+    }
+    if (action === 'framePrev' || action === 'frameNext') { this.step(action === 'framePrev' ? -1 : 1); return; }
+    if (action === 'markIn' || action === 'markOut') {
+      const at = this.frameAnchor >= 0 ? this.frameAnchor : this.cursorMs;
+      this.mark(at, action === 'markIn', false, true);
+      return;
+    }
+    if (['keyPrev', 'keyNext', 'keyIn', 'keyOut'].includes(action)) { this.keyAction(action); return; }
+    if (action === 'seek' || action === 'seekKey' || action === 'seekFrame' || action === 'stop') {
+      const ms = action === 'stop' ? 0 : Math.round(Number(args[1]));
       if (!Number.isFinite(ms)) { return; }
       this.running = false;
       this.until = -1;
+      this.loopFrom = -1;
       this.target = Math.max(0, ms);
       this.keyAnchor = -1;
-      this.keySeek = args[0] === 'seekKey' ? this.target : -1;
+      this.keySeek = action === 'seekKey' ? this.target : -1;
+      this.frameAnchor = -1;
+      this.frameSeek = action === 'seekFrame' ? this.target : -1;
       if (!this.source || this.failed) { this.locate(this.target); }
-    } else if (args[0] === 'line' || args[0] === 'play') {
+    } else if (['line', 'play', 'loop', 'previewIn', 'previewOut'].includes(action)) {
+      if (action === 'loop' && this.loopFrom >= 0) { this.stopPreview(); return; }
       this.keyAnchor = -1;
       this.keySeek = -1;
+      this.frameSeek = -1;
+      this.frameAnchor = -1;
       if (!this.source || this.failed) {
         this.locate(Math.max(0, this.startMs));
         this.onMessage(this.failed ? '媒体不可用，请换用本机支持的视频' : '请先载入视频');
         return;
       }
-      if (args[0] === 'line') {
-        if (this.endMs <= this.startMs || this.duration > 0 && this.startMs >= this.duration) {
-          this.onMessage('当前行没有可播放的区间');
-          return;
-        }
-        this.target = Math.max(0, this.startMs);
-        this.until = this.endMs;
+      if (action !== 'play') {
+        const range = playbackRange(action, this.startMs, this.endMs, this.duration, this.before, this.after);
+        if (!range) { this.onMessage('当前区间不可试听，请检查边界与留白'); return; }
+        this.target = range.from;
+        this.until = range.to;
+        this.loopFrom = action === 'loop' ? range.from : -1;
         this.running = true;
       } else {
         this.until = -1;
+        this.loopFrom = -1;
         this.running = !this.running;
         if (this.running && this.duration > 0 && this.cursorMs >= this.duration) { this.target = 0; }
       }
@@ -699,7 +893,10 @@ export struct MediaDeck {
 
   private rangeChanged(): void {
     if (!this.active) { return; }
-    if (this.startMs < this.left || this.startMs >= this.left + this.span) { this.center(this.startMs); }
+    if (this.loopFrom >= 0) { this.stopPreview(); }
+    if (!(this.continuous && this.running) && (this.startMs < this.left || this.startMs >= this.left + this.span)) {
+      this.center(this.startMs);
+    }
     this.paint();
   }
 
@@ -823,14 +1020,17 @@ export struct MediaDeck {
   private paint(): void {
     const c = this.ctx;
     const w = this.waveW;
-    const h = this.waveH;
-    if (!this.active || w < 2 || h < 24) { return; }
+    const height = this.waveH;
+    if (!this.active || w < 2 || height < 24) { return; }
+    // Reserve TimingLane.strip() for neighboring rows, including in spectrum mode.
+    const strip = height >= 90 ? 22 : height >= 58 ? 14 : 0;
+    const h = this.laneId >= 0 && this.editable ? height - strip : height;
     const scale = w / this.span;
     const a = (this.startMs - this.left) * scale;
     const b = (this.endMs - this.left) * scale;
     const mid = (h + 20) / 2;
     c.fillStyle = '#0A101A';
-    c.fillRect(0, 0, w, h);
+    c.fillRect(0, 0, w, height);
     c.fillStyle = '#18313A';
     c.fillRect(Math.max(0, a), 20, Math.max(0, Math.min(b, w) - Math.max(0, a)), h - 20);
     c.fillStyle = '#1A2636';
@@ -854,7 +1054,8 @@ export struct MediaDeck {
       c.fillRect(Math.max(0, a), 20, Math.max(0, Math.min(b, w) - Math.max(0, a)), h - 20);
       c.fillStyle = '#FFFFFF';
       c.fillText('8 kHz', 3, 33);
-      if (h >= 84) { c.fillText('4 kHz', 3, mid); c.fillText('0 Hz', 3, h - 4); }
+      if (h >= 84) { c.fillText('4 kHz', 3, mid); }
+      if (h >= 56) { c.fillText('0 Hz', 3, h - 4); }
     } else if (n && this.duration > 0) {
       const count = Math.min(Math.ceil(w), 1600);
       const stepX = w / count;
@@ -883,6 +1084,14 @@ export struct MediaDeck {
         c.fillRect(x, mid - high * amplitude, stepX, Math.max(1, (high - low) * amplitude));
       }
     }
+    if (this.showQuiet && this.peakFilled > 0) {
+      if (!this.quiet) { this.quiet = new SilenceIndex(); }
+      const spans = this.quiet.visible(this.peaks, this.peakFilled, this.duration, this.left, this.span);
+      c.fillStyle = '#F6D582';
+      for (let i = 0; i + 1 < spans.length; i += 2) {
+        c.fillRect((spans[i] - this.left) * scale, mid + 3, (spans[i + 1] - spans[i]) * scale, 2);
+      }
+    }
     if (this.keyCount) { this.paintKeys(scale, h); }
     c.fillStyle = MINT;
     c.fillRect(a, 20, 2, h - 20);
@@ -894,13 +1103,21 @@ export struct MediaDeck {
     c.fillRect((this.cursorMs - this.left) * scale, 0, 1.5, h);
   }
 
-  private mark(ms: number, start: boolean, key: boolean = false): void {
+  private mark(ms: number, start: boolean, key: boolean = false, atCursor: boolean = false): void {
+    if (this.editable === false || this.laneMulti) { this.onMessage('请先选择单行再打点'); return; }
     const at = Math.max(0, Math.round(ms / 10) * 10);
+    if (atCursor && !start && this.continuous && at <= this.startMs) {
+      this.onMessage('出点必须晚于当前入点，请重新标记');
+      return;
+    }
     if (start) {
       this.onMark(at, Math.max(this.endMs, at + 10));
     } else {
-      this.onMark(Math.max(0, Math.min(this.startMs, at - 10)), Math.max(10, at));
+      this.onMark(Math.max(0, Math.min(this.startMs, at - 10)), Math.max(10, at), atCursor);
     }
+    // Cursor marks never seek: ASS rounding must not move a paused PTS or
+    // interrupt continuous playback. Mouse and keyframe picks still relocate.
+    if (atCursor) { return; }
     this.control(key ? 'seekKey:' + ms : 'seek:' + at);
   }
 
@@ -956,11 +1173,11 @@ export struct MediaDeck {
       case KeyCode.KEYCODE_S:
       case KeyCode.KEYCODE_SPACE: this.control('line'); break;
       case KeyCode.KEYCODE_G:
-      case KeyCode.KEYCODE_ENTER: this.onCommit(); break;
+      case KeyCode.KEYCODE_ENTER: if (this.editable && !this.laneMulti) { this.onCommit(); } break;
       case KeyCode.KEYCODE_DPAD_LEFT: this.control('seek:' + (this.cursorMs - 40)); break;
       case KeyCode.KEYCODE_DPAD_RIGHT: this.control('seek:' + (this.cursorMs + 40)); break;
-      case KeyCode.KEYCODE_I: this.mark(this.cursorMs, true); break;
-      case KeyCode.KEYCODE_O: this.mark(this.cursorMs, false); break;
+      case KeyCode.KEYCODE_I: this.control('markIn'); break;
+      case KeyCode.KEYCODE_O: this.control('markOut'); break;
       default: return false;
     }
     return true;
@@ -968,11 +1185,19 @@ export struct MediaDeck {
 
   @Builder
   private deckButton(label: string, action: () => void, accent: boolean = false) {
-    Button(label === '播放' && this.running ? '暂停' : label, { type: ButtonType.Normal })
-      .fontSize(12).fontColor(accent ? Color.Black : Color.White)
-      .backgroundColor(accent ? MINT : '#253344').borderRadius(5)
-      .height(28).layoutWeight(label === '+' || label === '−' ? 1 : 1.6)
-      .padding({ left: 1, right: 1 }).onClick(action)
+    // Builder arguments are passed by value. Read transport state here so live labels track it.
+    Button(label === '播放' && this.running ? '暂停' :
+      label === 'AB 循环' && this.loopFrom >= 0 ? '停循环' :
+      label === '前一帧' && (!this.frameCount || this.frameFallback) ? '−40 ms' :
+      label === '后一帧' && (!this.frameCount || this.frameFallback) ? '+40 ms' : label, { type: ButtonType.Normal })
+      .fontSize(12).fontColor(this.buttonActive(label, accent) ? Color.Black : Color.White)
+      .backgroundColor(this.buttonActive(label, accent) ? MINT : '#253344').borderRadius(5)
+      .height(30).constraintSize({ minWidth: 34 })
+      .padding({ left: 8, right: 8 }).onClick(action)
+  }
+
+  private buttonActive(label: string, primary: boolean): boolean {
+    return primary || (label === 'AB 循环' && this.loopFrom >= 0) || (label === '静音提示' && this.showQuiet);
   }
 
   private trackLabel(): string {
@@ -1001,6 +1226,72 @@ export struct MediaDeck {
       { value: '最近关键帧设为终点', enabled: ready, action: () => this.keyAction('keyOut') }
     ];
     return items;
+  }
+
+  private paddingMenu(before: boolean): MenuElement[] {
+    const items: MenuElement[] = [];
+    for (const ms of [0, 100, 250, 500, 750, 1000, 1500, 2000]) {
+      items.push({ value: ((before ? this.before : this.after) === ms ? '✓ ' : '') + (before ? '前留白 ' : '后留白 ') + ms + ' ms',
+        action: () => {
+          this.stopPreview();
+          if (before) { this.before = ms; } else { this.after = ms; }
+        } });
+    }
+    items.push({ value: '均为 0 时，边界前后各听 400 ms', enabled: false, action: () => {} });
+    return items;
+  }
+
+  private speedMenu(): MenuElement[] {
+    const items: MenuElement[] = [];
+    for (const rate of [0.5, 0.75, 1]) {
+      items.push({ value: (rate === this.speed ? '✓ ' : '') + rate + '×', action: () => this.setSpeed(rate) });
+    }
+    return items;
+  }
+
+  private frameLabel(): string {
+    if (!this.frameCount) { return '40 ms 步进'; }
+    const index = frameAt(this.frames, this.frameAnchor >= 0 ? this.frameAnchor : this.cursorMs);
+    const numberText = index >= 0 ? '帧 ' + (index + 1) : '首帧前';
+    return numberText + (this.frameFallback ? ' · 40 ms 步进' : ' · PTS 实验');
+  }
+
+  private frameMenu(): MenuElement[] {
+    const items: MenuElement[] = [
+      { value: this.videoInfo || '暂无视频信息', enabled: false, action: () => {} },
+      { value: this.frameLabel() + ' · ' + this.cursorMs + ' ms', enabled: false, action: () => {} },
+      { value: '← → 固定步进 40 ms · ASS 保存到厘秒', enabled: false, action: () => {} },
+      { value: (this.showQuiet ? '✓ ' : '') + '金线提示静音候选（不切行）', action: () => this.control('silence') }
+    ];
+    return items;
+  }
+
+  @Builder
+  private transport() {
+    Scroll() {
+      Row({ space: 5 }) {
+        this.deckButton('播放', () => this.control('play'), true)
+        this.deckButton('试听', () => this.control('line'))
+        this.deckButton('AB 循环', () => this.control('loop'))
+        if (this.laneId >= 0 && this.editable && !this.laneMulti) {
+          this.deckButton('标入', () => this.control('markIn'))
+          this.deckButton('标出', () => this.control('markOut'))
+          this.deckButton('确认下一句', () => this.onCommit())
+        }
+        this.deckButton('停止', () => this.control('stop'))
+        this.deckButton('−', () => this.zoom(2))
+        this.deckButton('+', () => this.zoom(0.5))
+        this.deckButton('听入点', () => this.control('previewIn'))
+        this.deckButton('听出点', () => this.control('previewOut'))
+        Text('前 ' + this.before + ' ms ▾').fontSize(12).fontColor(MINT).height(30).bindMenu(this.paddingMenu(true))
+        Text('后 ' + this.after + ' ms ▾').fontSize(12).fontColor(MINT).height(30).bindMenu(this.paddingMenu(false))
+        Text(this.speed + '× ▾').fontSize(12).fontColor(MINT).height(30).bindMenu(this.speedMenu())
+        this.deckButton('前一帧', () => this.step(-1))
+        this.deckButton('后一帧', () => this.step(1))
+        this.deckButton('静音提示', () => this.control('silence'))
+      }
+    }
+    .width('100%').height(32).scrollable(ScrollDirection.Horizontal).align(Alignment.Start).scrollBar(BarState.Auto)
   }
 
   build() {
@@ -1034,79 +1325,85 @@ export struct MediaDeck {
       })
 
       this.divider()
-      Column({ space: 7 }) {
-        Row({ space: this.waveWidth < 330 ? 4 : 8 }) {
-          Text(this.trackLabel()).id('mediaAudioTrack').fontSize(12).fontColor(MINT).height(24)
-            .bindMenu(this.trackMenu()).accessibilityText('选择音轨')
-          Text(this.spectrumMode ? '波形' : '频谱').id('mediaSpectrum').fontSize(12).fontColor(MINT).height(24)
-            .onClick(() => this.toggleSpectrum()).accessibilityText(this.spectrumMode ? '显示音频波形' : '显示音频频谱')
-          Text('关键帧 ▾').id('mediaKeyframes').fontSize(12).fontColor('#C097FF').height(24)
-            .bindMenu(this.keyMenu()).accessibilityText('关键帧定位与打轴')
-          if (this.waveWidth >= 450) {
-            Text(this.status).fontSize(12).fontColor(MINT).maxLines(1).layoutWeight(1)
-          } else {
-            Blank()
+      Column({ space: 3 }) {
+        Row({ space: 6 }) {
+          Scroll() {
+            Row({ space: 9 }) {
+              Text(this.trackLabel()).id('mediaAudioTrack').fontSize(12).fontColor(MINT).height(24)
+                .bindMenu(this.trackMenu()).accessibilityText('选择音轨')
+              Text(this.spectrumMode ? '波形' : '频谱').id('mediaSpectrum').fontSize(12).fontColor(MINT).height(24)
+                .onClick(() => this.toggleSpectrum()).accessibilityText(this.spectrumMode ? '显示音频波形' : '显示音频频谱')
+              Text('关键帧 ▾').id('mediaKeyframes').fontSize(12).fontColor('#C097FF').height(24)
+                .bindMenu(this.keyMenu()).accessibilityText('关键帧定位与打轴')
+              Text(this.frameLabel() + ' ▾').id('mediaFrameInfo').fontSize(12).fontColor(DIM).height(24)
+                .bindMenu(this.frameMenu()).accessibilityText('帧号、帧率、分辨率、编码及静音提示')
+              Text(this.videoInfo).fontSize(11).fontColor(DIM)
+            }
           }
+          .layoutWeight(1).height(24).scrollable(ScrollDirection.Horizontal).align(Alignment.Start).scrollBar(BarState.Off)
           Text(stamp(this.cursorMs)).fontSize(this.waveWidth < 385 ? 12 : 15).fontColor(Color.White).fontWeight(FontWeight.Medium)
-          if (this.waveWidth >= 340) {
-            Text('/  ' + stamp(this.duration)).fontSize(12).fontColor(DIM)
+          if (this.waveWidth >= 440) {
+            Text('/ ' + stamp(this.duration)).fontSize(12).fontColor(DIM)
           }
         }
         .width('100%').height(24)
 
-        Canvas(this.ctx)
-          .width('100%').layoutWeight(1).focusable(true).focusOnTouch(true)
-          .onReady(() => {
-            this.waveW = this.ctx.width;
-            this.waveH = this.ctx.height;
-            this.paint();
-          })
-          .onAreaChange((_, area) => {
-            this.waveW = Number(area.width);
-            this.waveH = Number(area.height);
-            this.paint();
-          })
-          .onTouch((e: TouchEvent) => {
-            if (e.source !== SourceType.TouchScreen || e.type !== TouchType.Up || !this.waveW ||
-              !e.changedTouches.length) { return; }
-            const fraction = Math.max(0, Math.min(1, e.changedTouches[0].x / this.waveW));
-            this.control('seek:' + (this.left + this.span * fraction));
-          })
-          .onMouse((e: MouseEvent) => {
-            if (e.action !== MouseAction.Press || !this.waveW) { return; }
-            const ms = this.left + this.span * e.x / this.waveW;
-            if (e.y <= 20 || e.button === MouseButton.Middle) {
-              this.control('seek:' + ms);
-            } else if (e.button === MouseButton.Left || e.button === MouseButton.Right) {
-              this.mark(ms, e.button === MouseButton.Left);
-            }
-          })
-          .onFocus(() => this.onFocusWave())
-          .onKeyEvent((e: KeyEvent) => this.keyboard(e))
-
-        Row({ space: this.waveWidth < 385 ? 3 : 6 }) {
-          this.deckButton('播放', () => this.control('play'), true)
-          this.deckButton(this.waveWidth < 385 ? '试听' : '试听本行', () => this.control('line'))
-          this.deckButton('停止', () => this.control('stop'))
-          this.deckButton('−', () => this.zoom(2))
-          this.deckButton('+', () => this.zoom(0.5))
-        }
-        .width('100%')
-        Row({ space: 8 }) {
-          Text((this.waveWidth < 385 ? 'I ' : '左键 / I  起点  ') + stamp(this.startMs))
-            .fontSize(11).fontColor(MINT).layoutWeight(1).maxLines(1)
-          Text((this.waveWidth < 385 ? 'O ' : '右键 / O  终点  ') + stamp(this.endMs))
-            .fontSize(11).fontColor('#FFA77C').layoutWeight(1).maxLines(1)
-          if (this.waveWidth >= 450) {
-            Text('点刻度定位').fontSize(11).fontColor(DIM).maxLines(1)
-          } else {
-            Text(this.status).fontSize(10).fontColor(DIM).maxLines(1).layoutWeight(1)
+        Stack() {
+          Canvas(this.ctx)
+            .width('100%').height('100%').focusable(this.laneId < 0 || !this.editable).focusOnTouch(true)
+            .hitTestBehavior(this.laneId >= 0 && this.editable ? HitTestMode.None : HitTestMode.Default)
+            .onReady(() => {
+              this.waveW = this.ctx.width;
+              this.waveH = this.ctx.height;
+              this.paint();
+            })
+            .onAreaChange((_, area) => {
+              this.waveW = Number(area.width);
+              this.waveH = Number(area.height);
+              this.paint();
+            })
+            .onTouch((e: TouchEvent) => {
+              if (e.source !== SourceType.TouchScreen || e.type !== TouchType.Up || !this.waveW ||
+                !e.changedTouches.length) { return; }
+              const fraction = Math.max(0, Math.min(1, e.changedTouches[0].x / this.waveW));
+              this.control('seek:' + (this.left + this.span * fraction));
+            })
+            .onMouse((e: MouseEvent) => {
+              if (e.action !== MouseAction.Press || !this.waveW) { return; }
+              const ms = this.left + this.span * e.x / this.waveW;
+              if (e.y <= 20 || e.button === MouseButton.Middle) {
+                this.control('seek:' + ms);
+              } else if (e.button === MouseButton.Left || e.button === MouseButton.Right) {
+                this.mark(ms, e.button === MouseButton.Left);
+              }
+            })
+            .onFocus(() => this.onFocusWave())
+            .onKeyEvent((e: KeyEvent) => this.keyboard(e))
+          if (this.laneId >= 0 && this.editable) {
+            TimingLane({
+              laneRows: this.laneRows, laneId: this.laneId, laneMulti: this.laneMulti,
+              onDragMark: (start: number, end: number, move: boolean) => this.onDragMark(start, end, move, this.duration),
+              onLaneSelect: this.onLaneSelect,
+              startMs: this.startMs, endMs: this.endMs, left: this.left, span: this.span,
+              duration: this.duration, cursorMs: this.cursorMs, getKeys: (): Int32Array => this.keys,
+              onSeek: (ms: number) => this.control('seek:' + ms),
+              onMouseMark: (ms: number, start: boolean) => this.mark(ms, start),
+              onFocusWave: this.onFocusWave, onWaveKey: (e: KeyEvent): boolean => this.keyboard(e)
+            }).width('100%').height('100%')
           }
+        }.width('100%').layoutWeight(1)
+
+        this.transport()
+        Row({ space: 6 }) {
+          Text('I ' + stamp(this.startMs)).fontSize(11).fontColor(MINT).maxLines(1)
+          Text('O ' + stamp(this.endMs)).fontSize(11).fontColor('#FFA77C').maxLines(1)
+          Text(this.loopFrom >= 0 ? 'AB 循环 · ' + this.speed + '×' : this.status)
+            .fontSize(11).fontColor(this.loopFrom >= 0 ? MINT : DIM).maxLines(1).layoutWeight(1)
         }
-        .width('100%')
+        .width('100%').height(15)
       }
       .width(this.vertical ? '100%' : Math.max(1, this.extent - GRIP - this.pictureExtent()))
-      .height(this.vertical ? Math.max(1, this.extent - GRIP - this.pictureExtent()) : '100%').padding(10)
+      .height(this.vertical ? Math.max(1, this.extent - GRIP - this.pictureExtent()) : '100%').padding({ top: 4, bottom: 4, left: 8, right: 8 })
       .onAreaChange((_, area) => { this.waveWidth = Number(area.width); })
     }
     .width('100%').height('100%').backgroundColor('#101722')

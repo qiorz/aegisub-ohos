@@ -273,7 +273,15 @@ export interface NativeWaveStep {
 
 export interface NativeKeyStep {
   job: number;
+  /** Sync PTS for this step only, in demux order. */
   times: Int32Array;
+  /** Complete display order in ms on the final step; empty while pending or unavailable. */
+  frames: Int32Array;
+  /** MIME and nominal rate are for display only, never for seeking. */
+  codec: string;
+  fps: number;
+  width: number;
+  height: number;
 }
 
 /** A transport control's polled state. */

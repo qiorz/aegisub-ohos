@@ -38,7 +38,15 @@ export function defaultShortcuts(): Shortcut[] {
     new Shortcut('comment', '切换注释', 'Ctrl+Shift+C', true),
     new Shortcut('delete', '删除行', 'Delete', true),
     new Shortcut('selectAll', '全选字幕', 'Ctrl+A', true),
-    new Shortcut('merge', '合并选中行', 'Ctrl+J', true)
+    new Shortcut('merge', '合并选中行', 'Ctrl+J', true),
+    new Shortcut('continuous', '连续打轴开关', 'F4'),
+    new Shortcut('markIn', '标记入点', 'F5'),
+    new Shortcut('markOut', '标记出点', 'F6'),
+    new Shortcut('loop', '本行 A/B 循环', 'F8'),
+    new Shortcut('framePrev', '上一帧', 'F9'),
+    new Shortcut('frameNext', '下一帧', 'F10'),
+    new Shortcut('previewIn', '试听入点', 'Alt+['),
+    new Shortcut('previewOut', '试听出点', 'Alt+]')
   ];
 }
 
@@ -85,7 +93,9 @@ export function decodeShortcuts(config: string): Shortcut[] {
   if (!config || config.length > 4096) { return items; }
   try {
     const pairs = JSON.parse(config) as string[];
-    if (!Array.isArray(pairs) || pairs.length !== items.length) { return items; }
+    // 1.3.x persisted all 24 actions. Keep custom bindings, even on new defaults.
+    const legacy = 24;
+    if (!Array.isArray(pairs) || (pairs.length !== items.length && pairs.length !== legacy)) { return items; }
     const seen = new Set<string>();
     for (const pair of pairs) {
       if (typeof pair !== 'string') { return defaultShortcuts(); }
@@ -94,6 +104,14 @@ export function decodeShortcuts(config: string): Shortcut[] {
       if (!item || fields.length !== 2 || seen.has(item.id)) { return defaultShortcuts(); }
       seen.add(item.id);
       item.key = fields[1];
+    }
+    if (pairs.length === legacy) {
+      const old = items.slice(0, legacy);
+      if (old.some((s: Shortcut) => !seen.has(s.id))) { return defaultShortcuts(); }
+      for (let i = legacy; i < items.length; i++) {
+        const binding = items[i];
+        if (old.some((s: Shortcut) => s.key === binding.key)) { binding.key = ''; }
+      }
     }
     for (const item of items) {
       if (shortcutError(items, item.id, item.key)) { return defaultShortcuts(); }

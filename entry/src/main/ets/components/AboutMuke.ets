@@ -113,7 +113,7 @@ export struct AboutMuke {
         Image($r('app.media.app_icon')).width(44).height(44).borderRadius(11)
         Column({ space: 3 }) {
           Text('幕刻').fontSize(21).fontWeight(FontWeight.Bold).fontColor(theme(this.light).text)
-          Text('1.3.0   /   qiorz').fontColor(theme(this.light).muted).fontSize(12)
+          Text('1.4.0   /   qiorz').fontColor(theme(this.light).muted).fontSize(12)
         }.alignItems(HorizontalAlign.Start)
         Blank()
         Button('关闭').fontSize(14).height(32).fontColor(theme(this.light).text).backgroundColor(theme(this.light).button).onClick(this.onClose)

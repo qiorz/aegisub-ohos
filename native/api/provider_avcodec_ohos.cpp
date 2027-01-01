@@ -77,6 +77,7 @@ bool DecodeAVCodecPeaks(int, int, int, float *) { return false; }
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <memory>
@@ -1431,6 +1432,11 @@ struct KeyScanner {
 	std::unique_ptr<OH_AVBuffer, decltype(&OH_AVBuffer_Destroy)> buffer{nullptr, OH_AVBuffer_Destroy};
 	int track = 0;
 	int64_t samples = 0;
+	std::vector<int32_t> frames;
+	std::string codec;
+	double fps = 0;
+	int32_t width = 0, height = 0;
+	bool frame_limit = false;
 };
 std::mutex key_mutex;
 std::unique_ptr<KeyScanner> scanner;
@@ -1452,6 +1458,11 @@ int32_t MediaKeyStart(int fd, int track) {
 	int32_t type = -1;
 	if (!format.p || !OH_AVFormat_GetIntValue(format.p, OH_MD_KEY_TRACK_TYPE, &type) || type != MEDIA_TYPE_VID)
 		return 0;
+	const char *mime = nullptr;
+	if (OH_AVFormat_GetStringValue(format.p, OH_MD_KEY_CODEC_MIME, &mime) && mime) job->codec = mime;
+	OH_AVFormat_GetDoubleValue(format.p, OH_MD_KEY_FRAME_RATE, &job->fps);
+	OH_AVFormat_GetIntValue(format.p, OH_MD_KEY_WIDTH, &job->width);
+	OH_AVFormat_GetIntValue(format.p, OH_MD_KEY_HEIGHT, &job->height);
 	job->demuxer.p = OH_AVDemuxer_CreateWithSource(job->source.p);
 	if (!job->demuxer.p || OH_AVDemuxer_SelectTrackByID(job->demuxer.p, track) != AV_ERR_OK) return 0;
 	job->buffer.reset(OH_AVBuffer_Create(8 * 1024 * 1024));
@@ -1461,8 +1472,9 @@ int32_t MediaKeyStart(int fd, int track) {
 	return key_id;
 }
 
-bool MediaKeyStep(int32_t id, std::vector<int32_t> &times, bool &done) {
-	std::lock_guard<std::mutex> lock(key_mutex);
+// Caller holds key_mutex. Keep sync samples separate from the optional PTS batch.
+static bool MediaKeyStep(int32_t id, std::vector<int32_t> &times, bool &done,
+                         std::vector<int32_t> *batch = nullptr, uint32_t skip_flags = 0, bool *eos = nullptr) {
 	if (!scanner || key_id != id) return false;
 	auto &job = *scanner;
 	using Clock = std::chrono::steady_clock;
@@ -1475,17 +1487,59 @@ bool MediaKeyStep(int32_t id, std::vector<int32_t> &times, bool &done) {
 		if (rc == AV_ERR_UNKNOWN && job.samples > 1) { done = true; break; }
 		OH_AVCodecBufferAttr attr{};
 		if (rc != AV_ERR_OK || OH_AVBuffer_GetBufferAttr(job.buffer.get(), &attr) != AV_ERR_OK) return false;
-		if (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) { done = true; break; }
-		if ((attr.flags & AVCODEC_BUFFER_FLAGS_SYNC_FRAME) && attr.size > 0 &&
-		    attr.pts >= 0 && attr.pts < int64_t(INT32_MAX) * 1000)
-			times.push_back(static_cast<int32_t>((attr.pts + 500) / 1000));
-	} while (times.size() < 8192 && Clock::now() < until);
+		if (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) {
+			done = true;
+			if (eos) *eos = true;
+			break;
+		}
+		// MP4 demuxers may return parameter sets and the IDR in ONE sample.
+		// Reject config-only packets, but keep complete sync samples carrying SPS/PPS.
+		const auto reject = (attr.flags & AVCODEC_BUFFER_FLAGS_SYNC_FRAME)
+			? (skip_flags & ~uint32_t(AVCODEC_BUFFER_FLAGS_CODEC_DATA)) : skip_flags;
+		if (attr.size <= 0 || (attr.flags & reject) || attr.pts < 0 || attr.pts >= int64_t(INT32_MAX) * 1000)
+			continue;
+		const auto ms = static_cast<int32_t>((attr.pts + 500) / 1000);
+		if (batch) batch->push_back(ms);
+		if (attr.flags & AVCODEC_BUFFER_FLAGS_SYNC_FRAME) times.push_back(ms);
+	} while (times.size() < 8192 && (!batch || batch->size() < 8192) && Clock::now() < until);
 	return true;
 }
 
 void MediaKeyRelease(int32_t id) {
 	std::lock_guard<std::mutex> lock(key_mutex);
 	if (key_id == id) scanner.reset();
+}
+
+bool MediaKeyStep(int32_t id, MediaKeyResult &result) {
+	std::lock_guard<std::mutex> lock(key_mutex);
+	if (!scanner || key_id != id) return false;
+	auto &job = *scanner;
+	constexpr uint32_t skip = AVCODEC_BUFFER_FLAGS_CODEC_DATA | AVCODEC_BUFFER_FLAGS_DISCARD |
+	                          AVCODEC_BUFFER_FLAGS_INCOMPLETE_FRAME;
+	std::vector<int32_t> batch;
+	bool eos = false;
+	if (!MediaKeyStep(id, result.times, result.done, job.frame_limit ? nullptr : &batch, skip, &eos)) return false;
+
+	// At most 4 MiB of timestamps. Continue the sync index even after overflow.
+	auto &pts = job.frames;
+	if (pts.size() + batch.size() > 1048576) {
+		job.frame_limit = true;
+		std::vector<int32_t>().swap(pts);
+	} else if (!batch.empty()) {
+		pts.insert(pts.end(), batch.begin(), batch.end());
+	}
+	// Packets arrive in decode order. Sort across all steps, and never publish
+	// a prefix as a complete frame index on an ambiguous demuxer error.
+	if (eos && !job.frame_limit) {
+		std::sort(pts.begin(), pts.end());
+		pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+		if (pts.size() > 1) result.frames = std::move(pts);
+	}
+	result.codec = job.codec;
+	result.fps = std::isfinite(job.fps) && job.fps > 0 ? job.fps : 0;
+	result.width = std::max(0, job.width);
+	result.height = std::max(0, job.height);
+	return true;
 }
 
 #endif // AGI_HAVE_MEDIA_STACK

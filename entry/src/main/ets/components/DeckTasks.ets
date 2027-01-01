@@ -38,6 +38,8 @@ export function startWave(path: string, duration: number, columns: number, audio
   finally { fileIo.closeSync(file); }
 }
 
+// Only the final result contains the complete PTS index. Never merge partial
+// frame lists in the UI: B-frames can cross task boundaries in decode order.
 @Concurrent
 export function indexKeys(path: string, track: number, job: number): NativeKeyStep {
   const api = nativeAegisub as AegisubNative;

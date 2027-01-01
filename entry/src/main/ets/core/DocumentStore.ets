@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { convertSrtBytes } from './SrtImport';
@@ -12,6 +13,7 @@ export interface ImportedScript {
 
 const BLOCK_SIZE: number = 256 * 1024;
 const MAX_IMPORT_BYTES: number = 32 * 1024 * 1024;
+const MAX_RECOVERY_BYTES: number = 128 * 1024 * 1024;
 const TOO_LARGE: string = '文件过大（上限 32 MB）';
 
 function utf8(text: string): Uint8Array {
@@ -30,37 +32,64 @@ function removeQuietly(path: string): void {
 async function readBytes(fd: number, size: number): Promise<Uint8Array> {
   const result = new Uint8Array(size);
   const block = new ArrayBuffer(Math.min(size, BLOCK_SIZE));
-  fileIo.lseek(fd, 0);
+  seekTo(fd, 0);
   let pos = 0;
   while (pos < size) {
-    const count = await fileIo.read(fd, block, { length: Math.min(block.byteLength, size - pos) });
-    if (count <= 0) { throw new Error('文件读取不完整'); }
+    const length = Math.min(block.byteLength, size - pos);
+    const count = await fileIo.read(fd, block, { length: length });
+    if (!Number.isInteger(count) || count <= 0 || count > length) { throw new Error('文件读取不完整'); }
     result.set(new Uint8Array(block, 0, count), pos);
     pos += count;
   }
   return result;
 }
 
-async function replaceBytes(fd: number, bytes: Uint8Array): Promise<void> {
-  fileIo.lseek(fd, 0);
-  let pos = 0;
-  while (pos < bytes.length) {
-    const end = Math.min(pos + BLOCK_SIZE, bytes.length);
+function seekTo(fd: number, position: number): void {
+  if (fileIo.lseek(fd, position) !== position) { throw new Error('文件定位失败'); }
+}
+
+async function writeRange(fd: number, bytes: Uint8Array, pos: number, limit: number): Promise<void> {
+  seekTo(fd, pos);
+  while (pos < limit) {
+    const end = Math.min(pos + BLOCK_SIZE, limit);
     const block = bytes.buffer.slice(bytes.byteOffset + pos, bytes.byteOffset + end);
     const count = await fileIo.write(fd, block);
-    if (count <= 0 || count > block.byteLength) { throw new Error('文件写入不完整'); }
+    if (!Number.isInteger(count) || count <= 0 || count > block.byteLength) { throw new Error('文件写入不完整'); }
     pos += count;
   }
-  // Do not discard the old tail until every new byte has been written.
-  if ((await fileIo.stat(fd)).size > bytes.length) {
-    await fileIo.truncate(fd, bytes.length);
-  }
-  await fileIo.fsync(fd);
+}
+
+// Keep verification memory bounded even for long scripts with embedded fonts.
+async function verifyBytes(fd: number, bytes: Uint8Array): Promise<void> {
   if ((await fileIo.stat(fd)).size !== bytes.length) { throw new Error('文件长度校验失败'); }
-  const actual = await readBytes(fd, bytes.length);
-  for (let i = 0; i < bytes.length; i++) {
-    if (actual[i] !== bytes[i]) { throw new Error('文件内容校验失败'); }
+  seekTo(fd, 0);
+  const block = new ArrayBuffer(Math.min(BLOCK_SIZE, bytes.length));
+  const view = new Uint8Array(block);
+  let pos = 0;
+  while (pos < bytes.length) {
+    const length = Math.min(block.byteLength, bytes.length - pos);
+    const count = await fileIo.read(fd, block, { length: length });
+    if (!Number.isInteger(count) || count <= 0 || count > length) { throw new Error('文件读取不完整'); }
+    for (let i = 0; i < count; i++) {
+      if (view[i] !== bytes[pos + i]) { throw new Error('文件内容校验失败'); }
+    }
+    pos += count;
   }
+  if ((await fileIo.stat(fd)).size !== bytes.length) { throw new Error('文件长度校验失败'); }
+}
+
+async function finishWrite(fd: number, bytes: Uint8Array): Promise<void> {
+  if ((await fileIo.stat(fd)).size > bytes.length) { await fileIo.truncate(fd, bytes.length); }
+  await fileIo.fsync(fd);
+  await verifyBytes(fd, bytes);
+}
+
+function storageFailure(code: number, fallback: string): string {
+  if (code === 13900025 || code === 13900041) { return '存储空间不足，请清理空间或另存到其他位置'; }
+  if (code === 201 || code === 13900001 || code === 13900012 || code === 13900027) {
+    return '目标只读或文件授权失效，请另存为新文件';
+  }
+  return fallback;
 }
 
 function extensionOf(path: string): string {
@@ -320,43 +349,69 @@ export class DocumentStore {
     return uri;
   }
 
-  async writeExisting(uri: string, data: string): Promise<void> {
-    await this.writeDocument(uri, data, false);
+  async writeExisting(uri: string, data: string, expected?: string): Promise<void> {
+    await this.writeDocument(uri, data, false, expected);
   }
 
-  private async writeDocument(uri: string, data: string, fresh: boolean): Promise<void> {
+  private async writeDocument(uri: string, data: string, fresh: boolean, expected?: string): Promise<void> {
     if (this.writing) { throw new Error('正在保存，请稍后重试'); }
     this.writing = true;
     let failure = '无法打开目标，请检查文件授权或另存为新文件';
+    let uncertain = false;
     try {
       const bytes = utf8(data);
       const file = await fileIo.open(uri, fileIo.OpenMode.READ_WRITE);
       failure = '无法核对原文件，请另存为新文件';
       try {
         const size = (await fileIo.stat(file.fd)).size;
+        if (!Number.isSafeInteger(size) || size < 0) { throw new Error(failure); }
         if (fresh && size !== 0) {
           failure = '目标已有内容，请使用新文件名';
           throw new Error(failure);
         }
-        // URI grants do not generally allow atomic rename. Snapshot before changing any bytes.
-        const backup = await readBytes(file.fd, size);
-        if ((await fileIo.stat(file.fd)).size !== size) { throw new Error(failure); }
+        // An existing URI may now point at a file modified by another application.
+        // Use the last verified serialization for both comparison and rollback.
+        let backup: Uint8Array;
+        if (expected !== undefined) {
+          failure = '副本已改变或无法核对，请另存为新文件';
+          backup = utf8(expected);
+          await verifyBytes(file.fd, backup);
+        } else {
+          if (size > MAX_IMPORT_BYTES && size > bytes.length) { throw new Error(failure); }
+          backup = await readBytes(file.fd, size);
+          if ((await fileIo.stat(file.fd)).size !== size) { throw new Error(failure); }
+        }
+        // Document grants do not allow atomic rename. Reserve growth *before*
+        // overwriting any old content, so ENOSPC only requires trimming the tail.
+        let prefixTouched = false;
+        failure = '写入或校验失败，请检查空间或另存为新文件';
         try {
-          failure = '写入或校验失败，请检查空间或另存为新文件';
-          await replaceBytes(file.fd, bytes);
-        } catch {
-          try {
-            await replaceBytes(file.fd, backup);
-          } catch {
-            failure = '写入失败，未能确认文件已还原，请保留当前编辑并另存';
+          if (bytes.length > size) {
+            await writeRange(file.fd, bytes, size, bytes.length);
+            if (size > 0) { await fileIo.fsync(file.fd); }
           }
+          if (size > 0) {
+            prefixTouched = true;
+            await writeRange(file.fd, bytes, 0, Math.min(size, bytes.length));
+          }
+          await finishWrite(file.fd, bytes);
+        } catch (error) {
+          try {
+            if (prefixTouched) { await writeRange(file.fd, backup, 0, size); }
+            await finishWrite(file.fd, backup);
+          } catch {
+            uncertain = true;
+          }
+          failure = storageFailure((error as BusinessError)?.code, failure);
           throw new Error(failure);
         }
+        failure = '关闭文件失败，请核对副本并另存为新文件';
       } finally {
         await fileIo.close(file);
       }
-    } catch {
-      throw new Error(failure);
+    } catch (error) {
+      const reason = storageFailure((error as BusinessError)?.code, failure);
+      throw new Error(uncertain ? reason + '；未能确认文件已还原，请保留编辑并另存' : reason);
     } finally {
       this.writing = false;
     }
@@ -364,23 +419,12 @@ export class DocumentStore {
 
   saveRecovery(data: string): void {
     if (data.length === 0) { throw new Error('恢复记录不能为空'); }
+    if (data.length > MAX_RECOVERY_BYTES) { throw new Error('恢复记录过大，请手动保存'); }
     const temp = this.recoveryPath + '.tmp';
     try {
       const bytes = utf8(data);
-      const file = fileIo.openSync(temp, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      try {
-        let pos = 0;
-        while (pos < bytes.length) {
-          const end = Math.min(pos + BLOCK_SIZE, bytes.length);
-          const block = bytes.buffer.slice(bytes.byteOffset + pos, bytes.byteOffset + end);
-          const count = fileIo.writeSync(file.fd, block);
-          if (count <= 0 || count > block.byteLength) { throw new Error('恢复记录写入不完整'); }
-          pos += count;
-        }
-        fileIo.fsyncSync(file.fd);
-      } finally {
-        fileIo.closeSync(file);
-      }
+      if (bytes.length > MAX_RECOVERY_BYTES) { throw new Error('恢复记录过大'); }
+      writeLocalBytes(temp, bytes);
       if (fileIo.readTextSync(temp) !== data) { throw new Error('恢复记录校验失败'); }
       fileIo.renameSync(temp, this.recoveryPath);
     } catch {
@@ -392,6 +436,8 @@ export class DocumentStore {
   readRecovery(): string {
     try {
       if (!fileIo.accessSync(this.recoveryPath)) { return ''; }
+      const size = fileIo.statSync(this.recoveryPath).size;
+      if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_RECOVERY_BYTES) { throw new Error('恢复记录大小异常'); }
       const data = fileIo.readTextSync(this.recoveryPath);
       if (data.length === 0) { throw new Error('恢复记录为空'); }
       return data;

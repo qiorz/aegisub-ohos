@@ -15,12 +15,24 @@ export class SubtitleRows implements IDataSource {
     const index = this.listeners.indexOf(listener);
     if (index >= 0) { this.listeners.splice(index, 1); }
   }
+  private rowVersions: Map<number, number> = new Map<number, number>();
+  update(index: number, line: NativeLine): void {
+    this.items[index] = line;
+    this.rowVersions.set(index, (this.rowVersions.get(index) || 0) + 1);
+    this.listeners.forEach((listener: DataChangeListener) => listener.onDataChange(index));
+  }
+  append(line: NativeLine): void {
+    const index = this.items.length;
+    this.items.push(line);
+    this.listeners.forEach((listener: DataChangeListener) => listener.onDataAdd(index));
+  }
   replace(lines: NativeLine[]): void {
+    this.rowVersions.clear();
     this.items = lines;
     this.version++;
     this.listeners.forEach((listener: DataChangeListener) => listener.onDataReloaded());
   }
-  key(index: number): string { return `${this.version}:${index}`; }
+  key(index: number): string { return `${this.version}:${index}:${this.rowVersions.get(index) || 0}`; }
 }
 
 @Component

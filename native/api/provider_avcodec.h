@@ -96,8 +96,17 @@ int32_t WaveJobStart(int fd, int duration_ms, int columns, std::string *error,
                      int audio_track = -1, bool spectrum = false);
 
 // Worker only. Release after the last step or when cancelled.
+struct MediaKeyResult {
+	std::vector<int32_t> times;  // Incremental sync samples.
+	std::vector<int32_t> frames; // Full, sorted PTS only on confirmed EOS.
+	std::string codec;
+	double fps = 0;
+	int32_t width = 0, height = 0;
+	bool done = false;
+};
+
 int32_t MediaKeyStart(int fd, int track);
-bool MediaKeyStep(int32_t id, std::vector<int32_t> &times, bool &done);
+bool MediaKeyStep(int32_t id, MediaKeyResult &result);
 void MediaKeyRelease(int32_t id);
 
 /// Advance for at most `budget_ms`.  Returns false on a decoder failure.  `done` is
